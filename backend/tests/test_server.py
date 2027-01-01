@@ -50,7 +50,9 @@ TUNNEL = {"id": ID, "name": "existing-tunnel", "config_src": "cloudflare"}
 ROUTE = {"hostname": HOST, "service": "http://127.0.0.1:8000", "originRequest": {}}
 FALLBACK = {"service": "http_status:404"}
 RULES = {"ingress": [ROUTE, FALLBACK]}
-ADMIN = "mock-scoped-admin-" + "x" * 24
+ADMIN = "mock-scoped-admin-".ljust(40, "x")
+USER_API = "cfut_" + ADMIN + "test00"
+ACCOUNT_API = "cfat_" + ADMIN + "test00"
 TOKEN = base64.b64encode(
     json.dumps({"a": ACCOUNT, "t": ID, "s": "c2VjcmV0"}).encode()
 ).decode()
@@ -64,7 +66,8 @@ class ProvisionTests(unittest.TestCase):
         env = patch.dict(os.environ, {}, clear=True)
         env.start()
         self.addCleanup(env.stop)
-        self.client = server.Cloudflare(ADMIN)
+        self.secret = ADMIN
+        self.client = server.Cloudflare(self.secret)
         self.requests = []
         self.data = []
         self.client._http.open = self.handle
@@ -74,7 +77,12 @@ class ProvisionTests(unittest.TestCase):
         self.assertTrue(
             req.full_url.startswith("https://api.cloudflare.com/client/v4/")
         )
-        self.assertEqual(req.get_header("Authorization"), "Bearer " + ADMIN)
+        self.assertEqual(req.get_header("Authorization"), "Bearer " + self.secret)
+        self.assertEqual(req.get_header("Accept"), "application/json")
+        self.assertEqual(
+            req.get_header("Content-type"),
+            "application/json" if req.data is not None else None,
+        )
         body = json.loads(req.data) if req.data else None
         self.assertNotIn(ADMIN, str(body))
         self.assertNotIn(TEST_KEY, str(body))
@@ -83,6 +91,304 @@ class ProvisionTests(unittest.TestCase):
         if isinstance(result, Exception):
             raise result
         return io.BytesIO(json.dumps({"success": True, "result": result}).encode())
+
+    def http_error(self, status, *errors):
+        body = {"success": False, "errors": list(errors), "result": None}
+        return server.urllib.error.HTTPError(
+            "https://invalid",
+            status,
+            self.secret,
+            {},
+            io.BytesIO(json.dumps(body).encode()),
+        )
+
+    def test_user_token_verified_first_without_misidentifying_account_tokens(self):
+        for secret in (USER_API, ACCOUNT_API, ADMIN):
+            with (
+                self.subTest(prefix=secret[:5]),
+                redirect_stdout(io.StringIO()) as output,
+            ):
+                self.secret = secret
+                client = server.Cloudflare("  Authorization: Bearer " + secret + "  ")
+                client._http.open = self.handle
+                self.requests.clear()
+                self.data = [[ZONE], [RECORD], TUNNEL, {"config": RULES}, TOKEN]
+                if secret == USER_API:
+                    self.data.insert(0, {"status": "active", "id": ACCOUNT})
+                self.assertEqual(client.provision(NAMED), TOKEN)
+                urls = [req[1] for req in self.requests]
+                if secret == USER_API:
+                    self.assertEqual(urls.pop(0), "/user/tokens/verify")
+                    self.assertIn("User API Token aktif", output.getvalue())
+                self.assertEqual(urls[0], "/zones?name=syntra.fun")
+                self.assertNotIn("/user/tokens/verify", urls)
+                self.assertNotIn(secret, output.getvalue())
+
+    def test_invalid_input_never_sent_and_hidden_prompt_can_be_corrected(self):
+        invalid = [
+            ACCOUNT,
+            "cfk_" + ADMIN,
+            "cfut_incomplete",
+            USER_API[:40],
+            ACCOUNT_API[:40],
+            "Bearer " + ZONE_ID,
+            TOKEN,
+            ADMIN + "\r\nInjected: " + ADMIN,
+            "curl https://example.org/",
+            "a" * 25,
+        ]
+        with patch("server.urllib.request.build_opener") as opener:
+            for value in invalid:
+                with self.assertRaises(server.TokenError) as caught:
+                    server.Cloudflare(value)
+                self.assertNotIn(value, str(caught.exception))
+            opener.assert_not_called()
+        with (
+            patch("server.ask_secret", side_effect=[ACCOUNT, "", TOKEN]) as ask,
+            redirect_stdout(io.StringIO()) as log,
+        ):
+            self.assertEqual(server.prompt_connector(NAMED), TOKEN)
+        self.assertEqual(ask.call_count, 3)
+        self.assertIn("ID Cloudflare", log.getvalue())
+        self.assertNotIn(ACCOUNT, log.getvalue())
+        self.assertNotIn(TOKEN, log.getvalue())
+
+    def test_nested_400_diagnosed_without_printing_provider_input_and_retry_succeeds(
+        self,
+    ):
+        self.secret = USER_API
+        error = self.http_error(
+            400,
+            {
+                "code": 6003,
+                "message": USER_API,
+                "error_chain": [
+                    {"code": 6111, "message": "Bearer " + TOKEN},
+                    {"code": TEST_KEY, "message": ACCOUNT},
+                ],
+            },
+        )
+        self.data = [
+            error,
+            {"status": "active"},
+            [ZONE],
+            [RECORD],
+            TUNNEL,
+            {"config": RULES},
+            TOKEN,
+        ]
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch("server.RUNTIME", Path(directory)),
+            patch("server.ask_secret", side_effect=[USER_API, USER_API]) as ask,
+            patch("server.urllib.request.build_opener", return_value=self.client._http),
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            self.assertEqual(
+                server.prepare_tunnel(Config(key=TEST_KEY)).tunnel_token, TOKEN
+            )
+            self.assertEqual(next(Path(directory).iterdir()).read_text(), TOKEN)
+        self.assertTrue(error.closed)
+        self.assertEqual(ask.call_count, 2)
+        self.assertEqual(
+            [r[1] for r in self.requests][:3],
+            [
+                "/user/tokens/verify",
+                "/user/tokens/verify",
+                "/zones?name=syntra.fun",
+            ],
+        )
+        self.assertTrue(all(r[0] == "GET" for r in self.requests))
+        self.assertIn(
+            "HTTP 400 · CF 6003/6111 saat memeriksa User API Token", output.getvalue()
+        )
+        for secret in (USER_API, TOKEN, TEST_KEY, ACCOUNT):
+            self.assertNotIn(secret, output.getvalue())
+
+    def test_revoked_expired_and_invalid_user_tokens_cannot_reach_dns(self):
+        self.secret = USER_API
+        client = server.Cloudflare(self.secret)
+        client._http.open = self.handle
+        for result in (
+            {"status": "disabled"},
+            {"status": "expired"},
+            self.http_error(400, {"code": 1000}),
+        ):
+            self.data = [result]
+            with self.assertRaises(server.TokenError):
+                client.provision(NAMED)
+        self.assertEqual(self.requests, [("GET", "/user/tokens/verify", None)] * 3)
+
+    def test_early_400_distinguishes_zone_dns_and_tunnel_without_retrying_writes(self):
+        for preceding, step in [
+            ([], "mencari zona"),
+            ([[ZONE]], "membaca DNS"),
+            ([[ZONE], [RECORD]], "membaca tunnel tujuan CNAME"),
+            ([[ZONE], []], "mencari Named Tunnel"),
+            ([[ZONE], [], []], "membuat Named Tunnel"),
+            ([[ZONE], [RECORD], TUNNEL], "membaca rute tunnel"),
+            ([[ZONE], [RECORD], TUNNEL, {"config": RULES}], "mengambil Tunnel Token"),
+            ([[ZONE], [], [], {**TUNNEL, "token": TOKEN}], "menyimpan rute tunnel"),
+            ([[ZONE], [], [], {**TUNNEL, "token": TOKEN}, {}], "membuat CNAME"),
+        ]:
+            self.data = [
+                *preceding,
+                self.http_error(400, {"code": 1234, "message": ADMIN}),
+            ]
+            with (
+                self.subTest(step=step),
+                patch("server.Cloudflare", return_value=self.client),
+                patch("server.ask_secret", return_value=ADMIN) as ask,
+                self.assertRaises(SetupError) as caught,
+            ):
+                server.prompt_connector(NAMED)
+            ask.assert_called_once()
+            self.assertIn("HTTP 400 · CF 1234 saat " + step, str(caught.exception))
+            self.assertNotIn(ADMIN, str(caught.exception))
+            self.assertNotIn(ACCOUNT, str(caught.exception))
+
+    def test_error_payload_is_bounded_even_when_not_json(self):
+        secret = ("<html>" + ADMIN + "</html>").encode() * 2000
+        response = io.BytesIO(secret)
+        error = server.urllib.error.HTTPError(
+            "https://invalid", 400, ADMIN, {}, response
+        )
+        self.data = [error]
+        with (
+            patch.object(response, "read", wraps=response.read) as read,
+            self.assertRaises(SetupError) as caught,
+        ):
+            self.client.provision(NAMED)
+        read.assert_called_once_with(65536)
+        self.assertIn("HTTP 400 saat mencari zona", str(caught.exception))
+        self.assertNotIn(ADMIN, str(caught.exception))
+        self.assertTrue(response.closed)
+
+    def test_403_after_verification_distinguishes_authorization_from_non_api_page(self):
+        self.secret = USER_API
+        client = server.Cloudflare(USER_API)
+        client._http.open = self.handle
+        for previous, problem, stage, hint in (
+            (
+                [],
+                self.http_error(403, {"code": 10000}),
+                "memeriksa User API Token",
+                "masa berlaku",
+            ),
+            (
+                [{"status": "active"}],
+                self.http_error(403, {"code": 10000}),
+                "mencari zona",
+                "Zone Read",
+            ),
+            (
+                [{"status": "active"}, [ZONE]],
+                self.http_error(403, {"code": 10000}),
+                "membaca DNS",
+                "DNS Edit",
+            ),
+            (
+                [{"status": "active"}, [ZONE], [RECORD]],
+                self.http_error(403, {"code": 10000}),
+                "membaca tunnel tujuan CNAME",
+                "Cloudflare Tunnel Edit",
+            ),
+            (
+                [],
+                server.urllib.error.HTTPError(
+                    "https://invalid",
+                    403,
+                    USER_API,
+                    {},
+                    io.BytesIO(("<html>" + USER_API + "</html>").encode()),
+                ),
+                "memeriksa User API Token",
+                "akses jaringan",
+            ),
+        ):
+            self.requests.clear()
+            self.data = [*previous, problem]
+            with (
+                self.subTest(stage=stage, hint=hint),
+                self.assertRaises(SetupError) as caught,
+            ):
+                client.provision(NAMED)
+            msg = str(caught.exception)
+            self.assertIn("HTTP 403", msg)
+            self.assertIn(stage, msg)
+            self.assertIn(hint, msg)
+            self.assertNotIn(USER_API, msg)
+            self.assertEqual("Client IP address filtering" in msg, bool(previous))
+            self.assertTrue(all(r[0] == "GET" for r in self.requests))
+
+    def test_connector_pasted_at_first_prompt_uses_no_management_api(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch("server.RUNTIME", Path(directory)),
+            patch("server.ask_secret", return_value=TOKEN) as ask,
+            patch("server.Cloudflare") as admin,
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            config = Config(key=TEST_KEY)
+            self.assertEqual(server.prepare_tunnel(config), NAMED)
+            self.assertEqual(server.prepare_tunnel(config), NAMED)
+            ask.assert_called_once()
+            admin.assert_not_called()
+            self.assertNotIn(TOKEN, output.getvalue())
+            self.assertIn("DNS dan rute Cloudflare tidak diubah", output.getvalue())
+
+    def test_shared_tunnel_with_three_apps_is_not_attached_or_modified(self):
+        routes = [
+            {"hostname": "example.org", "service": "http://localhost:3000"},
+            {"hostname": "www.example.org", "service": "http://localhost:3000"},
+            ROUTE,
+            FALLBACK,
+        ]
+        self.secret = USER_API
+        self.data = [
+            {"status": "active"},
+            [ZONE],
+            [RECORD],
+            {**TUNNEL, "status": "down"},
+            {"config": {"ingress": routes}},
+        ]
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch("server.RUNTIME", Path(directory)),
+            patch("server.ask_secret", return_value=USER_API) as ask,
+            patch("server.urllib.request.build_opener", return_value=self.client._http),
+        ):
+            with self.assertRaisesRegex(SetupError, "rute lain"):
+                server.prepare_tunnel(Config(key=TEST_KEY))
+            ask.assert_called_once()
+            self.assertFalse(list(Path(directory).iterdir()))
+        self.assertTrue(all(r[0] == "GET" for r in self.requests))
+        self.assertTrue(self.requests[-1][1].endswith("/configurations"))
+        self.assertFalse(any(r[1].endswith("/token") for r in self.requests))
+
+    def test_malformed_connector_can_be_corrected_without_using_management_api(self):
+        with (
+            patch("server.ask_secret", side_effect=[TOKEN[:-8], TOKEN]) as ask,
+            patch("server.Cloudflare") as admin,
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            self.assertEqual(server.prompt_connector(NAMED), TOKEN)
+            self.assertEqual(ask.call_count, 2)
+            admin.assert_not_called()
+            self.assertNotIn(TOKEN[:-8], output.getvalue())
+
+    def test_repeated_bad_secret_stops_without_cache_or_provider_writes(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch("server.RUNTIME", Path(directory)),
+            patch("server.ask_secret", return_value=ZONE_ID) as ask,
+            patch("server.urllib.request.build_opener") as opener,
+        ):
+            with self.assertRaises(server.TokenError):
+                server.prepare_tunnel(Config(key=TEST_KEY))
+            self.assertEqual(ask.call_count, 3)
+            opener.assert_not_called()
+            self.assertFalse(list(Path(directory).iterdir()))
 
     def test_dns_tunnel_wins_over_different_name_without_writes(self):
         self.data = [

@@ -20,7 +20,13 @@ Skrip membuat `backend/.env` dan kunci acak jika diperlukan. Kunci yang sudah ad
 
 Pilih salah satu cara berikut di terminal privat. Jangan tempelkan password Cloudflare, token, maupun API key ke chat atau GitHub.
 
-**Jika hanya tahu bahwa DNS `api.syntra.fun` sudah ada**, gunakan pemeriksaan otomatis. Masuk ke [Cloudflare API Tokens](https://dash.cloudflare.com/profile/api-tokens) dari browser. Pilih **Create Token → Create Custom Token**. Batasi token ke akun terkait dan zona `syntra.fun`. Beri tiga izin berikut untuk [mencari zona](https://developers.cloudflare.com/api/zones/methods/list/) dan [menyiapkan tunnel serta DNS](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel-api/).
+**Jika sudah ada tunnel khusus untuk API ini**, buka [Networking → Tunnels](https://dash.cloudflare.com/?to=/:account/tunnels). Pilih tunnel dan periksa tab **Routes**. Pastikan hanya ada satu aplikasi dengan hostname `api.syntra.fun`, path kosong, dan Service URL `http://127.0.0.1:8000`. Jika memakai port kustom, sesuaikan dengan `PORT`.
+
+- Di **Overview → Tunnel token**, klik **Copy**. Tempel seluruh [Tunnel Token](https://developers.cloudflare.com/tunnel/reference/tunnel-tokens/) berawalan `eyJ…` pada prompt pertama di ModelScope. Jika dashboard menampilkan perintah instalasi, ambil hanya nilai tokennya.
+- Skrip menjalankan konektor tanpa akses API pengelolaan. Token ini tidak bisa dipakai skrip untuk memeriksa atau mengubah daftar rute. Periksa daftar tersebut dulu di dashboard. Menjalankan konektor untuk tunnel yang dipakai beberapa aplikasi dapat meneruskan trafik aplikasi lain ke notebook.
+- Status [Down](https://developers.cloudflare.com/tunnel/observability/) menunjukkan konektor terputus. Periksa rute sebelum memulai konektor di notebook. Pertahankan DNS dan rute aplikasi lain.
+
+**Jika perlu menyiapkan DNS dan tunnel otomatis**, gunakan [User API Tokens](https://dash.cloudflare.com/?to=/:account/settings/profile/api-tokens). Pilih **Create token → Start from scratch**. Tambahkan satu kebijakan Account untuk akun pemilik domain dan satu kebijakan Zone khusus `syntra.fun`. Pilih hanya tiga izin berikut untuk [mencari zona](https://developers.cloudflare.com/api/zones/methods/list/) dan [menyiapkan tunnel serta DNS](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel-api/).
 
 | Lingkup | Izin | Akses |
 | --- | --- | --- |
@@ -28,15 +34,27 @@ Pilih salah satu cara berikut di terminal privat. Jangan tempelkan password Clou
 | Zone | Zone | Read |
 | Zone | DNS | Edit |
 
-Masukkan token itu saat muncul permintaan `Cloudflare API Token`. Terminal menyembunyikan input. Skrip mencari ID akun dan zona, lalu memeriksa DNS khusus `api.syntra.fun`.
+Pilih masa berlaku singkat, lalu **Continue to summary → Create token → Copy**. Tempel nilai lengkap `cfut_…` di prompt pertama. [Token hanya ditampilkan sekali](https://developers.cloudflare.com/fundamentals/api/get-started/create-token/). Terminal menyembunyikan input. Skrip [memeriksa status User API Token](https://developers.cloudflare.com/api/user/tokens/methods/verify/), mencari ID akun dan zona, lalu membaca DNS khusus `api.syntra.fun`.
 
 - Bila DNS sudah berupa [CNAME Proxied ke `<UUID>.cfargotunnel.com`](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/routing-to-tunnel/dns/), skrip memakai tunnel dari UUID tersebut, termasuk jika namanya berbeda dari `TUNNEL_NAME`.
 - Bila DNS belum ada, skrip mencari tunnel `qwen-syntra` lalu membuatnya jika diperlukan. Skrip mengisi rute kosong ke API lokal, memakai aturan terakhir `http_status:404`, dan membuat CNAME Proxied jika belum ada.
 - Bila ada record lain, rute untuk aplikasi lain, atau tujuan yang berbeda, skrip berhenti. Periksa **DNS → Records** dan **Networking → Tunnels → Routes**. Periksa pemilik dan fungsi record lama sebelum mengubahnya. Skrip tidak menghapus record, mengganti nameserver, atau mengalihkan alamat utama `syntra.fun`.
 
-**Jika sudah punya tunnel khusus dengan rute yang benar**, buka [Networking → Tunnels](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel/) dan pastikan published application `api.syntra.fun` mengarah ke `http://127.0.0.1:8000` tanpa path. Ambil [Tunnel Token](https://developers.cloudflare.com/tunnel/reference/tunnel-tokens/) dari perintah instalasi konektor. Tekan Enter saat diminta Cloudflare API Token, lalu masukkan **hanya nilai token konektor** setelah `--token`. Jalur ini mengandalkan konfigurasi tunnel yang sudah disiapkan dan tidak mengubah DNS.
-
 Untuk kedua jalur interaktif, hanya token konektor yang disimpan di `backend/.runtime/<hostname>-<port>.token` dengan izin Linux `0600`. Setelah penyiapan berhasil, token API Cloudflare yang dipakai khusus untuk inisialisasi dapat dicabut. Jaga kerahasiaan token konektor. Orang yang memilikinya dapat menjalankan konektor tunnel tersebut.
+
+#### Jika penyiapan Cloudflare gagal
+
+Pesan kegagalan mencantumkan tahap, status HTTP dan kode numerik Cloudflare bila tersedia. Cukup bagikan baris kegagalan tanpa token. Hindari menambah semua izin untuk mengatasi HTTP 403.
+
+| Tahap | Yang perlu diperiksa |
+| --- | --- |
+| Memeriksa User API Token | Periksa nilai dari **Copy** dan masa berlaku. ID token, akun atau zona tidak bisa dipakai sebagai token. |
+| Mencari zona | Pastikan kebijakan zona mencakup `syntra.fun` dan izin Zone Read. |
+| Membaca DNS atau membuat CNAME | Periksa DNS Edit untuk zona itu dan apakah record `api` sudah dipakai. |
+| Membaca atau membuat tunnel, rute, atau mengambil Tunnel Token | Periksa Cloudflare Tunnel Edit pada akun tempat zona dan tunnel berada. |
+| User API Token aktif tetapi permintaan berikutnya ditolak | Periksa [Client IP address filtering](https://developers.cloudflare.com/fundamentals/api/how-to/restrict-tokens/) untuk IP keluar ModelScope. Filter IP tidak diterapkan pada endpoint verifikasi token. |
+
+Jalankan `python server.py` lagi setelah koreksi. Jika ingin mengulang penyiapan tanpa memuat model, gunakan `python server.py --setup`. Opsi ini dapat membuat rute dan DNS saat memakai token API. Verifikasi publik baru berjalan saat server menyala.
 
 ### Hubungkan web lokal
 

@@ -11,6 +11,7 @@ import urllib.error
 import urllib.request
 import warnings
 from dataclasses import replace
+from http.client import HTTPException
 from urllib.parse import urlencode
 
 if __name__ == "__main__" and sys.version_info < (3, 10):
@@ -22,6 +23,140 @@ RUNTIME = ROOT / ".runtime"
 CLOUDFLARE = "https://api.cloudflare.com/client/v4"
 UUID = r"[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}"
 TAG = r"[a-f0-9]{32}"
+USER_VERIFY = "/user/tokens/verify"
+TOKEN_PAGE = "https://dash.cloudflare.com/?to=/:account/settings/profile/api-tokens"
+TUNNEL_PAGE = "https://dash.cloudflare.com/?to=/:account/tunnels"
+TOKEN_HELP = (
+    "Tempel nilai rahasia lengkap dari Copy setelah Create token (User API Token cfut_…). "
+    "Jika sudah tertutup dan belum disalin, buat token baru."
+)
+
+
+class TokenError(SetupError):
+    """An operator can correct the input before any Cloudflare write."""
+
+
+def api_secret(value):
+    token = re.sub(
+        r"^(?:Authorization:\s*)?Bearer\s+", "", value.strip(), flags=re.IGNORECASE
+    )
+    if re.fullmatch(TAG, token, re.IGNORECASE):
+        raise TokenError("Yang ditempel tampak seperti ID Cloudflare. " + TOKEN_HELP)
+    if token.startswith("cfk_"):
+        raise TokenError("Jangan pakai Global API Key. " + TOKEN_HELP)
+    if token.startswith("eyJ") and len(token) > 100:
+        raise TokenError(
+            "Untuk Tunnel Token gunakan TUNNEL_TOKEN atau tempel di prompt terminal. "
+            "Pastikan tunnel hanya meneruskan trafik ke API ini."
+        )
+    # Old user and account tokens have no prefix. Do not drop the prefix of
+    # current credentials or try to distinguish old tokens by their contents.
+    if token.startswith(("cfut_", "cfat_")):
+        valid = re.fullmatch(r"[A-Za-z0-9._~-]{40,507}", token[5:])
+    else:
+        valid = re.fullmatch(r"[A-Za-z0-9_-]{40}", token)
+    if not valid:
+        raise TokenError("Format Cloudflare API Token tidak sesuai. " + TOKEN_HELP)
+    return token
+
+
+def error_codes(payload):
+    """Only copy numeric codes. Cloudflare messages can echo user input."""
+    errors = payload.get("errors") if isinstance(payload, dict) else None
+    codes = []
+    for _ in range(4):
+        if not isinstance(errors, list):
+            break
+        nested = []
+        for error in errors[:8]:
+            if not isinstance(error, dict):
+                continue
+            code = error.get("code")
+            if type(code) is int and 0 < code < 100_000_000 and code not in codes:
+                codes.append(code)
+            chain = error.get("error_chain")
+            if isinstance(chain, list):
+                nested.extend(chain[:8])
+        errors = nested
+    return codes[:8]
+
+
+def api_failure(method, path, status, payload):
+    # Never include raw URLs, request headers, or the provider's free-form text.
+    step, hint = {
+        ("GET", "verify"): (
+            "memeriksa User API Token",
+            "Periksa nilai dan masa berlaku User API Token. Izin DNS belum diperiksa.",
+        ),
+        ("GET", "zones"): (
+            "mencari zona",
+            "Periksa izin Zone Read dan cakupan zona domain.",
+        ),
+        ("GET", "dns_records"): (
+            "membaca DNS",
+            "Periksa izin DNS Edit pada zona domain.",
+        ),
+        ("POST", "dns_records"): (
+            "membuat CNAME",
+            "Periksa DNS Edit dan record lama di DNS → Records.",
+        ),
+        ("GET", "cfd_tunnel"): (
+            "mencari Named Tunnel",
+            "Periksa Cloudflare Tunnel Edit pada akun domain.",
+        ),
+        ("POST", "cfd_tunnel"): (
+            "membuat Named Tunnel",
+            "Periksa Cloudflare Tunnel Edit dan nama tunnel.",
+        ),
+        ("GET", "configurations"): (
+            "membaca rute tunnel",
+            "Periksa pengelolaan tunnel di dashboard Cloudflare.",
+        ),
+        ("PUT", "configurations"): (
+            "menyimpan rute tunnel",
+            "Periksa izin Cloudflare Tunnel Edit dan rute hostname.",
+        ),
+        ("GET", "token"): (
+            "mengambil Tunnel Token",
+            "Periksa Cloudflare Tunnel Edit pada akun domain.",
+        ),
+    }.get(
+        (method, path.rsplit("/", 1)[-1]),
+        (
+            "membaca tunnel tujuan CNAME",
+            "Periksa apakah CNAME menuju tunnel aktif di akun ini dan izin Cloudflare Tunnel Edit tersedia.",
+        ),
+    )
+    codes = error_codes(payload)
+    label = f"Cloudflare HTTP {status}" if status else "Cloudflare menolak permintaan"
+    if codes:
+        label += " · CF " + "/".join(map(str, codes))
+    failure = SetupError
+    if status == 429:
+        hint = "Batas permintaan tercapai. Coba lagi nanti."
+    elif status and status >= 500:
+        hint = "Layanan Cloudflare sedang bermasalah. Coba lagi nanti."
+    elif status == 403 and not (isinstance(payload, dict) and "errors" in payload):
+        hint = (
+            "Respons 403 tidak memuat rincian API Cloudflare. "
+            "Periksa akses jaringan ModelScope ke api.cloudflare.com. Jangan tambah izin token."
+        )
+    elif 6111 in codes or status == 401 or (path == USER_VERIFY and 1000 in codes):
+        hint = "Kredensial ditolak. " + TOKEN_HELP
+        if method == "GET" and path in (USER_VERIFY, "/zones"):
+            failure = TokenError
+    elif 6003 in codes:
+        hint = "Cloudflare menolak header permintaan. Periksa format API Token."
+    elif status == 403 and path != USER_VERIFY:
+        hint += (
+            " Cek akun pemilik domain dan Client IP address filtering untuk IP keluar ModelScope. "
+            "Jangan pilih semua izin."
+        )
+    elif path.endswith("/dns_records") and any(
+        c in codes for c in (81053, 81057, 81058)
+    ):
+        hint = "Record DNS bentrok. Periksa DNS → Records sebelum mengubah record yang ada."
+    return failure(f"{label} saat {step}. {hint}")
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -34,11 +169,7 @@ class Cloudflare:
     """Small, fixed-origin API client. Only the connector token survives setup."""
 
     def __init__(self, token):
-        if not re.fullmatch(r"[A-Za-z0-9._~-]{20,512}", token):
-            raise SetupError(
-                "Gunakan Cloudflare API Token, tanpa awalan Bearer atau perintah shell."
-            )
-        self._token = token
+        self._token = api_secret(token)
         self._http = urllib.request.build_opener(
             urllib.request.ProxyHandler({}), NoRedirect()
         )
@@ -47,30 +178,30 @@ class Cloudflare:
         url = CLOUDFLARE + path
         if query:
             url += "?" + urlencode(query)
+        headers = {
+            "Authorization": "Bearer " + self._token,
+            "Accept": "application/json",
+            "User-Agent": "Qwen-ModelScope/1.0",
+        }
+        if body is not None:
+            headers["Content-Type"] = "application/json"
         req = urllib.request.Request(
             url,
             method=method,
-            headers={
-                "Authorization": "Bearer " + self._token,
-                "Content-Type": "application/json",
-            },
+            headers=headers,
             data=json.dumps(body).encode() if body is not None else None,
         )
         try:
             with self._http.open(req, timeout=20) as response:
                 data = json.loads(response.read(2 * 1024 * 1024))
         except urllib.error.HTTPError as exc:
-            exc.close()
-            hint = {
-                400: "Periksa konfigurasi, nama tunnel, dan konflik DNS.",
-                401: "Periksa Cloudflare API Token.",
-                403: "Periksa izin Zone Read, DNS Edit dan Cloudflare Tunnel Edit.",
-                404: "Tunnel atau konfigurasi tidak ditemukan. Periksa target CNAME di Cloudflare.",
-                409: "Ada konflik pada DNS atau tunnel. Periksa dashboard Cloudflare.",
-                429: "Batas permintaan tercapai. Coba lagi nanti.",
-            }.get(exc.code, "Periksa layanan Cloudflare dan coba kembali.")
-            raise SetupError(f"Cloudflare HTTP {exc.code}. {hint}") from None
-        except (OSError, ValueError, RecursionError):
+            with exc:
+                try:
+                    error = json.loads(exc.read(65536))
+                except (OSError, HTTPException, ValueError, RecursionError):
+                    error = None
+            raise api_failure(method, path, exc.code, error) from None
+        except (OSError, HTTPException, ValueError, RecursionError):
             raise SetupError(
                 "Tidak dapat membaca API Cloudflare. Periksa internet dan coba lagi."
             ) from None
@@ -79,9 +210,7 @@ class Cloudflare:
             or data.get("success") is not True
             or "result" not in data
         ):
-            raise SetupError(
-                "Operasi Cloudflare gagal. Periksa izin dan konfigurasi akun."
-            )
+            raise api_failure(method, path, None, data)
         result = data["result"]
         if isinstance(result, list):
             page = data.get("result_info") or {}
@@ -108,10 +237,25 @@ class Cloudflare:
     def provision(self, config: Config):
         host = config.hostname
         zone_name = host.split(".", 1)[1]
+        # This endpoint is specific to user tokens. Account/legacy tokens
+        # instead prove access with the scoped read of the zone itself.
+        if self._token.startswith("cfut_"):
+            info = self.request("GET", USER_VERIFY)
+            if not isinstance(info, dict) or info.get("status") != "active":
+                raise TokenError(
+                    "User API Token belum aktif, sudah kedaluwarsa, atau dinonaktifkan. "
+                    + TOKEN_HELP
+                )
+            print("User API Token aktif.", flush=True)
+        print(f"Memeriksa zona {zone_name} dan DNS {host}…", flush=True)
         zone = self.find("/zones", name=zone_name)
-        if not zone or zone.get("name") != zone_name or zone.get("status") != "active":
+        if not zone or zone.get("name") != zone_name:
             raise SetupError(
-                f"Zona {zone_name} belum aktif atau tidak dapat diakses oleh token."
+                f"Zona {zone_name} tidak terlihat. Periksa akun, izin Zone Read dan cakupan token untuk {zone_name}."
+            )
+        if zone.get("status") != "active":
+            raise SetupError(
+                f"Zona {zone_name} belum aktif di Cloudflare. Periksa status zona dan nameserver."
             )
         zone_id = checked_id(zone, "id", TAG)
         account = checked_id(zone.get("account"), "id", TAG)
@@ -287,6 +431,39 @@ def ask_secret(prompt):
         ) from None
 
 
+def prompt_connector(config):
+    print(
+        f"Jika tunnel khusus sudah memiliki rute {config.hostname} → {config.local_url}, "
+        f"salin Tunnel Token (eyJ…) dari Overview → Tunnel token di {TUNNEL_PAGE}\n"
+        f"Untuk mengatur rute dan DNS otomatis, gunakan User API Token (cfut_…) dari {TOKEN_PAGE}\n"
+        "Cukup Cloudflare Tunnel Edit pada akun domain, Zone Read dan DNS Edit pada zona domain.\n"
+        "Jika tab Routes memuat aplikasi lain, jangan jalankan token tunnel itu di notebook.",
+        flush=True,
+    )
+    for attempt in range(3):
+        value = ask_secret("Tunnel Token atau Cloudflare API Token (tersembunyi): ")
+        try:
+            if value and not (value.startswith("eyJ") and len(value) > 100):
+                return Cloudflare(value).provision(config)
+            if not value:
+                value = ask_secret("Tunnel Token (tersembunyi): ")
+            try:
+                check_token(value)
+            except SetupError:
+                raise TokenError(
+                    "Tunnel Token tidak valid. Salin token lengkap dari Overview → Tunnel token."
+                ) from None
+            print(
+                "Menggunakan Tunnel Token. DNS dan rute Cloudflare tidak diubah.",
+                flush=True,
+            )
+            return value
+        except TokenError as exc:
+            if attempt == 2:
+                raise
+            print(f"{exc} Coba lagi atau tekan Ctrl+C untuk berhenti.", flush=True)
+
+
 def prepare_tunnel(config: Config, *, renew=False):
     if config.tunnel_mode == "quick":
         if renew:
@@ -315,21 +492,10 @@ def prepare_tunnel(config: Config, *, renew=False):
         return replace(config, tunnel_token=token)
 
     api_token = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
-    if not api_token:
-        print(
-            "Penyiapan satu kali. Buka https://dash.cloudflare.com/profile/api-tokens\n"
-            "Buat token terbatas untuk akun dan zona ini dengan izin Cloudflare Tunnel Edit, Zone Read, DNS Edit.\n"
-            "Tekan Enter tanpa mengisi bila sudah memiliki Tunnel Token dan rute yang benar.",
-            flush=True,
-        )
-        api_token = ask_secret("Cloudflare API Token (tersembunyi): ")
     if api_token:
         token = Cloudflare(api_token).provision(config)
     else:
-        token = ask_secret(
-            "Tunnel Token dari konektor yang sudah dikonfigurasi (tersembunyi): "
-        )
-        check_token(token)
+        token = prompt_connector(config)
     RUNTIME.mkdir(mode=0o700, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=RUNTIME) as tmp:
         temp = os.path.join(tmp, "connector")
