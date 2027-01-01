@@ -10,6 +10,7 @@ import socket
 import subprocess
 import tempfile
 import time
+from contextlib import suppress
 from pathlib import Path
 
 import aiohttp
@@ -134,6 +135,13 @@ def build_engine(config: Config, gpu: GPU, allow_build=True):
 
 
 def command(config: Config, group: Selection, binary: Path, key_file: Path):
+    # Let llama.cpp inspect the tensor layout and decide how much to offload.
+    # A fixed GPU layer count would prevent its automatic fit calculation.
+    placement = (
+        ["--fit", "on", "--fit-target", str(config.reserve or 1536)]
+        if config.gpu_layers is None
+        else ["--fit", "off", "--gpu-layers", str(config.gpu_layers)]
+    )
     return [
         str(binary),
         "--model",
@@ -154,10 +162,7 @@ def command(config: Config, group: Selection, binary: Path, key_file: Path):
         str(config.context),
         "--flash-attn",
         "auto",
-        "--fit",
-        "on",
-        "--fit-target",
-        "1536",
+        *placement,
         "--batch-size",
         "512",
         "--ubatch-size",
@@ -172,9 +177,15 @@ async def warmup(config, key, proc):
         headers={"Authorization": f"Bearer {key}"}, trust_env=False
     ) as client:
         while time.monotonic() < deadline:
-            if proc.poll() is not None:
+            exit_code = proc.poll()
+            if os.name == "posix" and exit_code == -signal.SIGKILL:
                 raise SetupError(
-                    "llama-server berhenti. Periksa arsitektur GGUF, VRAM, dan log CUDA."
+                    "llama-server menerima SIGKILL. Periksa batas RAM kontainer dan log OOM ModelScope."
+                )
+            if exit_code is not None:
+                raise SetupError(
+                    f"llama-server berhenti (exit {exit_code}). Periksa log GGUF dan CUDA. "
+                    "Jika CUDA kehabisan memori, coba CONTEXT_SIZE=4096 VRAM_RESERVE_MIB=4096 python server.py."
                 )
             try:
                 async with client.get(
@@ -216,7 +227,7 @@ async def warmup(config, key, proc):
             ) from exc
 
 
-async def supervise(config, group, key, proc):
+async def supervise(config, group, key, proc, *, public=False):
     loop = asyncio.get_running_loop()
     task = asyncio.current_task()
     if task is not None and os.name == "posix":
@@ -227,38 +238,67 @@ async def supervise(config, group, key, proc):
     runner = web.AppRunner(
         app, access_log=None, handler_cancellation=True, shutdown_timeout=5
     )
-    await runner.setup()
+    tunnel_task = None
     try:
+        await runner.setup()
         site = web.TCPSite(runner, "127.0.0.1", config.port)
         await site.start()
         print(f"API siap di http://127.0.0.1:{config.port} · {MODEL} · {group.quant}")
-        print("Gunakan terminal kedua untuk perintah key dan tunnel.")
+        if public:
+            from tunnel import serve_tunnel
+
+            print("Membuka Cloudflare Quick Tunnel…", flush=True)
+            tunnel_task = asyncio.create_task(serve_tunnel(config))
+        else:
+            print("Gunakan terminal kedua untuk perintah key dan tunnel.")
         while proc.poll() is None:
+            if tunnel_task is not None and tunnel_task.done():
+                await tunnel_task
+                raise SetupError("Pengelola tunnel berhenti.")
             await asyncio.sleep(1)
         raise SetupError("Proses llama-server berhenti.")
     finally:
-        await runner.cleanup()
+        try:
+            if tunnel_task is not None:
+                tunnel_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await tunnel_task
+        finally:
+            await runner.cleanup()
 
 
-def run(config, group, gpu, binary):
+def check_ports(config):
     for port in (config.port, config.engine_port):
         with socket.socket() as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 sock.bind(("127.0.0.1", port))
             except OSError as exc:
                 raise SetupError(
                     f"Port {port} sudah dipakai. Sesuaikan backend/.env."
                 ) from exc
+
+
+def run(config, group, gpu, binary, *, public=False):
+    check_ports(config)
     key = secrets.token_urlsafe(40)
     with tempfile.TemporaryDirectory(dir=RUNTIME) as temp:
         key_file = Path(temp) / "engine.key"
         key_file.write_text(key + "\n", encoding="ascii")
         key_file.chmod(0o600)
+        if config.gpu_layers is None:
+            print(
+                f"llama.cpp · pembagian GPU/RAM otomatis · margin GPU {config.reserve or 1536} MiB."
+            )
+        else:
+            print(
+                f"llama.cpp · maksimum {config.gpu_layers} layer di GPU, sisanya di RAM."
+            )
         proc = subprocess.Popen(
             command(config, group, binary, key_file), env=environment(gpu)
         )
         try:
-            asyncio.run(supervise(config, group, key, proc))
+            asyncio.run(supervise(config, group, key, proc, public=public))
         except asyncio.CancelledError:
             pass
         finally:

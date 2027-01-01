@@ -1,6 +1,7 @@
 """Offline fixtures only. No model, GPU, or real Hub is accessed."""
 
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -8,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,6 +30,7 @@ from engine import command, environment
 from weights import (
     Part,
     Selection,
+    available_ram,
     budget_bytes,
     catalog,
     choose,
@@ -35,6 +38,7 @@ from weights import (
     download,
     inspect_hub,
     offline,
+    report_placement,
     verify,
 )
 
@@ -45,6 +49,11 @@ PART = Part("qwen-Q4_K_M.gguf", len(PAYLOAD), DIGEST)
 GPU_FIXTURE = GPU("NVIDIA A10", 23028, 22500, 528, 3, 44, "GPU-example")
 CONFIG = Config(key="a" * 40)
 GROUP = Selection(REVISION, "Q4_K_M", (PART,))
+SERVER_GPU = replace(GPU_FIXTURE, free=22712, used=316)
+SERVER_PART = Part(
+    "Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf", round(33.53 * 1024 * MIB), DIGEST
+)
+SERVER_GROUP = Selection(REVISION, "Q4_K_M", (SERVER_PART,))
 
 
 class LauncherTests(unittest.TestCase):
@@ -142,6 +151,10 @@ class ConfigTests(unittest.TestCase):
             {"PORT": "8081"},
             {"CONTEXT_SIZE": "16385"},
             {"CONTEXT_SIZE": "2305"},
+            {"GPU_LAYERS": "all"},
+            {"GPU_LAYERS": "0"},
+            {"GPU_LAYERS": "-1"},
+            {"GPU_LAYERS": "3.5"},
             {"API_KEY": "short"},
             {"HF_ENDPOINT": "http://untrusted.invalid"},
             {"HF_ENDPOINT": "https://alternate.invalid", "HF_TOKEN": "dummy"},
@@ -194,6 +207,32 @@ class ConfigTests(unittest.TestCase):
         self.assertIn("--api-key-file", args)
         self.assertNotIn(CONFIG.key, args)
 
+    def test_existing_env_automatically_uses_gpu_and_ram(self):
+        config = Config.load(self.folder)
+        self.assertIsNone(config.gpu_layers)
+        args = command(config, SERVER_GROUP, Path("llama-server"), Path("engine.key"))
+        self.assertEqual(args[args.index("--fit") + 1], "on")
+        self.assertEqual(args[args.index("--fit-target") + 1], "1536")
+        self.assertNotIn("--gpu-layers", args)
+        self.assertNotIn("--cpu-moe", args)
+        self.assertNotIn("--mlock", args)
+
+    def test_manual_layer_limit_is_independent_of_fit_margin(self):
+        with patch.dict(os.environ, {"GPU_LAYERS": "16", "VRAM_RESERVE_MIB": "4096"}):
+            config = Config.load(self.folder)
+        args = command(config, SERVER_GROUP, Path("llama-server"), Path("engine.key"))
+        self.assertEqual(args[args.index("--fit") + 1], "off")
+        self.assertEqual(args[args.index("--gpu-layers") + 1], "16")
+        self.assertNotIn("--fit-target", args)
+        auto = command(
+            replace(config, gpu_layers=None),
+            SERVER_GROUP,
+            Path("llama-server"),
+            Path("engine.key"),
+        )
+        self.assertEqual(auto[auto.index("--fit-target") + 1], "4096")
+        self.assertNotIn("--gpu-layers", auto)
+
 
 class SelectionTests(unittest.TestCase):
     def test_ignores_projectors_incomplete_splits_and_paths(self):
@@ -243,11 +282,59 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(
             choose(groups, CONFIG, replace(GPU_FIXTURE, free=19600)).quant, "Q3_K_M"
         )
+        self.assertEqual(
+            choose(groups, CONFIG, replace(GPU_FIXTURE, free=12000)).quant, "Q3_K_M"
+        )
         with self.assertRaises(SetupError):
-            choose(groups, CONFIG, replace(GPU_FIXTURE, free=12000))
+            choose(catalog(REVISION, [unknown]), CONFIG, GPU_FIXTURE)
         with self.assertRaises(SetupError):
             choose([], CONFIG, GPU_FIXTURE)
         self.assertEqual(budget_bytes(replace(GPU_FIXTURE, free=512), 8192), 0)
+
+    def test_a10_33_gib_gguf_selected_even_with_19_gib_budget(self):
+        self.assertEqual(choose([SERVER_GROUP], CONFIG, SERVER_GPU), SERVER_GROUP)
+        smaller = replace(GROUP, quant="Q3_K_S")
+        options = [smaller, SERVER_GROUP]
+        self.assertEqual(choose(options, CONFIG, SERVER_GPU), smaller)
+        for config in [
+            replace(CONFIG, quant="Q4_K_M"),
+            replace(CONFIG, filename=SERVER_PART.name),
+        ]:
+            self.assertEqual(choose(options, config, SERVER_GPU), SERVER_GROUP)
+
+    def test_host_memory_reading_accounts_for_container_limits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            meminfo = folder / "meminfo"
+            self.assertIsNone(available_ram(meminfo, folder))
+            meminfo.write_text("MemAvailable: 67108864 kB\n")
+            self.assertEqual(available_ram(meminfo, folder), 65536 * MIB)
+            (folder / "memory.max").write_text("max")
+            (folder / "memory.current").write_text(str(1024 * MIB))
+            self.assertEqual(available_ram(meminfo, folder), 65536 * MIB)
+            (folder / "memory.max").write_text(str(20480 * MIB))
+            self.assertEqual(available_ram(meminfo, folder), 19456 * MIB)
+            (folder / "memory.max").write_text("max")
+            legacy = folder / "memory"
+            legacy.mkdir()
+            (legacy / "memory.limit_in_bytes").write_text(str(20480 * MIB))
+            (legacy / "memory.usage_in_bytes").write_text(str(4096 * MIB))
+            self.assertEqual(available_ram(meminfo, folder), 16384 * MIB)
+
+    def test_low_ram_is_a_warning_not_a_file_size_veto(self):
+        with (
+            patch("weights.available_ram", return_value=512 * MIB),
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            report_placement(SERVER_GROUP, CONFIG, SERVER_GPU)
+        self.assertIn("Peringatan", output.getvalue())
+        self.assertIn("Tetap lanjut", output.getvalue())
+        with (
+            patch("weights.available_ram", return_value=None),
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            report_placement(SERVER_GROUP, CONFIG, SERVER_GPU)
+        self.assertIn("GPU + RAM", output.getvalue())
 
     def test_invalid_revision_rejected(self):
         with self.assertRaises(SetupError):
@@ -303,6 +390,47 @@ class MockHubTests(unittest.TestCase):
             REPO, files_metadata=True, timeout=35
         )
         self.hub.get_hf_file_metadata.assert_called_once()
+        self.hub.hf_hub_download.assert_not_called()
+
+    def test_server_log_scenario_through_check_download_and_serve(self):
+        sibling = self.hub.HfApi.return_value.model_info.return_value.siblings[0]
+        sibling.rfilename = SERVER_PART.name
+        sibling.size = SERVER_PART.size
+        self.hub.get_hf_file_metadata.return_value.size = SERVER_PART.size
+        with (
+            patch("weights.require_server", return_value=SERVER_GPU),
+            patch("weights.available_ram", return_value=19 * 1024 * MIB),
+            patch("weights.verify") as verify_mock,
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            selected = inspect_hub(self.conf)
+            self.hub.hf_hub_download.assert_not_called()
+            self.assertEqual(selected, SERVER_GROUP)
+            download(self.conf, selected)
+            self.hub.hf_hub_download.assert_called_once()
+            self.assertEqual(
+                self.hub.hf_hub_download.call_args.kwargs["filename"], SERVER_PART.name
+            )
+            self.assertEqual(offline(self.conf), selected)
+            self.assertEqual(verify_mock.call_count, 2)
+        for text in ["22.18 GiB", "19.18 GiB", "33.53 GiB", "14.35 GiB", "GPU + RAM"]:
+            self.assertIn(text, output.getvalue())
+
+    def test_hybrid_does_not_skip_disk_or_metadata_checks(self):
+        sibling = self.hub.HfApi.return_value.model_info.return_value.siblings[0]
+        sibling.size = SERVER_PART.size
+        with patch("weights.available_ram", return_value=None):
+            with self.assertRaisesRegex(SetupError, "metadata"):
+                inspect_hub(self.conf)
+            self.hub.get_hf_file_metadata.return_value.size = SERVER_PART.size
+            with (
+                patch(
+                    "weights.shutil.disk_usage",
+                    return_value=SimpleNamespace(free=30 * 1024 * MIB),
+                ),
+                self.assertRaisesRegex(SetupError, "disk"),
+            ):
+                inspect_hub(self.conf)
         self.hub.hf_hub_download.assert_not_called()
 
     def test_revision_pinned_reuse_and_offline(self):

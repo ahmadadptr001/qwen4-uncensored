@@ -1,9 +1,7 @@
 """Linux-only operator commands. Importing this module never contacts the Hub."""
 
 import argparse
-import hashlib
 import os
-import platform
 import shutil
 import subprocess
 import sys
@@ -13,16 +11,13 @@ from pathlib import Path
 from config import ROOT, Config, SetupError, require_server
 
 RUNTIME = ROOT / ".runtime"
-CLOUDFLARED_TAG = "2026.12.2"
-CLOUDFLARED_SHA = "758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2"
 
 
 def ensure_runtime(command):
     env = RUNTIME / "venv"
     python = env / "bin" / "python"
-    if Path(sys.prefix).resolve() == env.resolve():
-        return
     if not python.exists():
+        print("Menyiapkan lingkungan Python di .runtime/venv…", flush=True)
         subprocess.run([sys.executable, "-m", "venv", str(env)], check=True)
     requirements = ROOT / "requirements.txt"
     marker = env / "studio-requirements.txt"
@@ -40,32 +35,13 @@ def ensure_runtime(command):
             check=True,
         )
         shutil.copyfile(requirements, marker)
-    os.execv(str(python), [str(python), "-u", str(ROOT / "launch.py"), command])
+    if Path(sys.prefix).resolve() != env.resolve():
+        os.execv(str(python), [str(python), "-u", str(ROOT / "launch.py"), command])
 
 
 def tunnel(config):
-    tool = shutil.which("cloudflared")
-    if not tool:
-        if platform.machine() != "x86_64":
-            raise SetupError("Instal cloudflared untuk arsitektur server ini.")
-        binary = RUNTIME / "cloudflared"
-        if not binary.exists():
-            url = f"https://github.com/cloudflare/cloudflared/releases/download/{CLOUDFLARED_TAG}/cloudflared-linux-amd64"
-            partial = binary.with_suffix(".partial")
-            with (
-                urllib.request.urlopen(url, timeout=60) as src,
-                partial.open("wb") as dest,
-            ):
-                shutil.copyfileobj(src, dest)
-            if hashlib.sha256(partial.read_bytes()).hexdigest() != CLOUDFLARED_SHA:
-                raise SetupError(
-                    "Checksum cloudflared tidak cocok. Unduhan tidak dijalankan."
-                )
-            partial.chmod(0o700)
-            partial.replace(binary)
-        if hashlib.sha256(binary.read_bytes()).hexdigest() != CLOUDFLARED_SHA:
-            raise SetupError("Periksa checksum cloudflared di .runtime.")
-        tool = str(binary)
+    from tunnel import cloudflared, tunnel_env
+
     url = f"http://127.0.0.1:{config.port}"
     try:
         with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
@@ -75,11 +51,12 @@ def tunnel(config):
                 raise SetupError("API belum siap.")
     except OSError as exc:
         raise SetupError("API belum siap. Jalankan start di terminal pertama.") from exc
+    tool = cloudflared()
     print("Gunakan URL https://….trycloudflare.com sebagai BASE_URL di frontend/.env.")
-    os.execv(tool, [tool, "tunnel", "--url", url])
+    os.execve(tool, [tool, "tunnel", "--url", url], tunnel_env())
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description="Qwen API untuk A10 ModelScope")
     parser.add_argument(
         "command",
@@ -91,10 +68,11 @@ def main():
             "build",
             "start",
             "serve",
+            "server",
             "tunnel",
         ),
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if sys.platform != "linux":
         raise SetupError("Perintah ini hanya untuk terminal Linux ModelScope.")
     os.chdir(ROOT)
@@ -120,9 +98,6 @@ def main():
     os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
     import fcntl
 
-    from engine import build_engine, run
-    from weights import download, inspect_hub, offline
-
     with (RUNTIME / "operator.lock").open("w") as handle:
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -130,29 +105,50 @@ def main():
             raise SetupError(
                 "Perintah backend lain masih berjalan di folder ini."
             ) from exc
-        if args.command == "build":
-            build_engine(config, gpu)
-            return
-        group = offline(config) if args.command == "serve" else inspect_hub(config)
-        if args.command == "check":
-            print("Pemeriksaan selesai. Bobot model tidak diunduh.")
-            return
-        if args.command == "download":
-            download(config, group)
-            return
-        binary = build_engine(config, gpu, allow_build=args.command == "start")
-        if args.command == "start":
-            download(config, group)
-        run(config, group, gpu, binary)
+        operate(args.command, config, gpu)
 
 
-if __name__ == "__main__":
+def operate(command, config, gpu):
+    from engine import build_engine, check_ports, run
+    from weights import download, inspect_hub, offline
+
+    public = command == "server"
+    if command == "build":
+        build_engine(config, gpu)
+        return
+    if command in ("start", "serve", "server"):
+        check_ports(config)
+    if public:
+        print("[1/5] Qwen Uncensored · konfigurasi, Python, GPU, dan port siap.")
+        print("[2/5] Memeriksa repositori, berkas GGUF, dan kapasitas server…")
+    group = offline(config) if command == "serve" else inspect_hub(config)
+    if command == "check":
+        print("Pemeriksaan selesai. Bobot model tidak diunduh.")
+        return
+    if command == "download":
+        download(config, group)
+        return
+    if public:
+        print("[3/5] Menyiapkan llama.cpp dan memeriksa CUDA…")
+    binary = build_engine(config, gpu, allow_build=command != "serve")
+    if command in ("start", "server"):
+        if public:
+            print("[4/5] Menyiapkan bobot dan memeriksa SHA-256…")
+        download(config, group)
+    if public:
+        print("[5/5] Memuat model, menguji inferensi, lalu membuka Cloudflare Tunnel…")
+    run(config, group, gpu, binary, public=public)
+
+
+def cli(argv=None):
     try:
-        main()
+        main(argv)
     except KeyboardInterrupt:
         sys.exit(130)
     except SetupError as exc:
         sys.exit(f"Gagal: {exc}")
+    except subprocess.TimeoutExpired as exc:
+        sys.exit(f"Waktu tunggu {Path(exc.cmd[0]).name} habis.")
     except subprocess.CalledProcessError as exc:
         sys.exit(
             f"Gagal menjalankan {Path(exc.cmd[0]).name} (exit {exc.returncode}). Lihat log di atas."
@@ -161,3 +157,7 @@ if __name__ == "__main__":
         sys.exit(
             f"Kesalahan sistem: {exc.strerror or type(exc).__name__}. Periksa disk, jaringan, dan dependensi."
         )
+
+
+if __name__ == "__main__":
+    cli()

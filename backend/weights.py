@@ -10,7 +10,7 @@ from pathlib import Path, PurePosixPath
 
 from config import GPU, MIB, REPO, Config, SetupError, require_server
 
-# Prefer a balanced 4-bit quantization. Only complete, budgeted groups are eligible.
+# Prefer a balanced 4-bit quantization. VRAM is a preference, not a file size limit.
 PREFERENCE = (
     "Q4_K_M",
     "Q4_K_S",
@@ -141,13 +141,59 @@ def choose(options: list[Selection], config: Config, gpu: GPU):
     for group in candidates:
         if group.size <= budget:
             return group
-    raise SetupError(
-        "VRAM tidak cukup untuk varian ini. Bebaskan GPU, kurangi konteks, atau pilih kuantisasi lebih kecil."
-    )
+    # llama.cpp can keep part of the model in system memory. Stay within the
+    # requested quant/file and minimize spill if no candidate fits entirely.
+    return min(candidates, key=lambda group: group.size)
 
 
 def readable(n: int):
     return f"{n / (1024 * MIB):.2f} GiB"
+
+
+def available_ram(meminfo=Path("/proc/meminfo"), cgroup=Path("/sys/fs/cgroup")):
+    """Best-effort Linux estimate, accounting for notebook container limits."""
+    estimates = []
+    try:
+        for line in meminfo.read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                estimates.append(int(line.split()[1]) * 1024)
+                break
+    except (OSError, ValueError, IndexError):
+        pass
+    for directory, limit_name, usage_name in (
+        (cgroup, "memory.max", "memory.current"),
+        (cgroup / "memory", "memory.limit_in_bytes", "memory.usage_in_bytes"),
+    ):
+        try:
+            limit = int((directory / limit_name).read_text().strip())
+            used = int((directory / usage_name).read_text().strip())
+        except (OSError, ValueError):
+            continue
+        # cgroup v1 represents unlimited memory with a very large integer.
+        if 0 < limit < 2**60 and used >= 0:
+            estimates.append(max(0, limit - used))
+    return min(estimates, default=None)
+
+
+def report_placement(group: Selection, config: Config, gpu: GPU):
+    budget = budget_bytes(gpu, config.context, config.reserve)
+    difference = group.size - budget
+    if difference <= 0:
+        return
+    print(
+        f"GPU + RAM · GGUF {readable(group.size)} · anggaran VRAM {readable(budget)} · "
+        f"selisih {readable(difference)}. Tetap lanjut dengan llama.cpp."
+    )
+    ram = available_ram()
+    if ram is not None:
+        print(f"Perkiraan RAM server yang masih tersedia {readable(ram)}.")
+        if ram < difference:
+            print(
+                "Peringatan: RAM terbatas. Pemuatan bisa lambat atau proses dihentikan sistem."
+            )
+    print(
+        "Pembagian bobot aktual ditentukan saat model dimuat. Sisakan RAM untuk inferensi."
+    )
 
 
 def disk_check(group: Selection, config: Config):
@@ -208,6 +254,7 @@ def inspect_hub(config: Config) -> Selection:
     for group in options:
         print(f"  {group.quant:<12} {readable(group.size):>11}  {group.first}")
     selected = choose(options, config, gpu)
+    report_placement(selected, config, gpu)
     print(
         f"Pilihan {selected.first} · {len(selected.parts)} bagian · revisi {selected.revision}"
     )
@@ -290,6 +337,7 @@ def offline(config: Config) -> Selection:
             "Manifest lokal tidak valid. Jalankan start atau download terlebih dahulu."
         ) from exc
     group = choose(groups, config, gpu)
+    report_placement(group, config, gpu)
     for part in group.parts:
         verify(group.directory(config) / part.name, part)
     return group

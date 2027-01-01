@@ -65,6 +65,7 @@ class Config:
     engine_port: int = 8081
     context: int = 8192
     reserve: int | None = None
+    gpu_layers: int | None = None
     gpu_index: int = 0
     quant: str = "AUTO"
     filename: str = ""
@@ -124,6 +125,9 @@ class Config:
             reserve=None
             if value("VRAM_RESERVE_MIB", "auto").lower() == "auto"
             else number("VRAM_RESERVE_MIB", 3072, 1536, 8192),
+            gpu_layers=None
+            if value("GPU_LAYERS", "auto").lower() == "auto"
+            else number("GPU_LAYERS", 1, 1, 1024),
             gpu_index=number("GPU_INDEX", 0, 0, 127),
             quant=value("GGUF_QUANT", "auto").upper(),
             filename=value("GGUF_FILE"),

@@ -4,48 +4,44 @@ Backend chat untuk **Qwen4-35B-A3B Uncensored** di Notebook Linux ModelScope den
 
 Backend berdiri sendiri. Aplikasi web, klien terminal, atau layanan lain dapat memanggil API melalui HTTP dengan kunci Bearer. Repositori ini hanya memuat backend dan dokumentasinya.
 
+## Jalankan di ModelScope
+
+Buka terminal pribadi di folder `backend` pada server ModelScope. Cukup jalankan satu perintah.
+
+```bash
+python server.py
+```
+
+Skrip membuat `backend/.env` dan kunci acak jika diperlukan. Konfigurasi dan kunci yang sudah ada tetap dipakai. Setelah menyiapkan dependensi di `.runtime/venv`, skrip memeriksa GPU, port, ruang disk, dan ketersediaan berkas di Hub.
+
+Skrip menyiapkan [llama.cpp dengan CUDA](https://github.com/ggml-org/llama.cpp/releases/tag/v1.3.0), mengunduh bobot yang diperlukan, dan memverifikasi ukuran, header GGUF, serta SHA-256. API baru dibuka setelah model menghasilkan token dan uji template serta tokenizer berhasil. Selanjutnya skrip membuka Cloudflare Quick Tunnel dan menguji `/health` melalui URL publik.
+
+**Salin tiga baris dari terminal ke `frontend/.env`** di laptop, lalu mulai ulang web. Berikut contoh format keluaran dengan nilai fiktif.
+
+```dotenv
+BASE_URL=https://nama-acak.trycloudflare.com
+API_KEY=ganti-dengan-kunci-dari-terminal-server
+STREAM=auto
+```
+
+Biarkan terminal tetap terbuka. **Ctrl+C** menghentikan tunnel, API, dan proses inferensi. Kunci tampil di terminal pribadi. Jangan bagikan tangkapan layar atau log yang memuat kunci, dan jangan menaruhnya di JavaScript browser.
+
+Jika tunnel terputus, skrip mencoba menyambungkannya kembali sambil mempertahankan API lokal. Saat alamat berubah, perbarui `BASE_URL` dan mulai ulang web. Jika terminal menampilkan *belum terverifikasi*, buka `/health` pada URL baru dari laptop dan tunggu hasil `{"status":"ok"}`.
+
+## Persyaratan dan penggunaan memori
+
+- Gunakan Linux dengan NVIDIA A10 24 GB, Python 3.10+, `venv`, `pip`, dan koneksi internet. Pilih image CUDA *devel* dengan `nvcc`, `git`, `cmake`, `make` dan compiler C++. Jika sudah ada binary CUDA yang kompatibel, isi `LLAMA_SERVER` di `backend/.env`.
+- Sediakan ruang disk sebesar unduhan ditambah minimal 1 GiB, serta ruang untuk kompilasi dan cache. Untuk GGUF 33,53 GiB yang belum tersedia, pemeriksaan unduhan membutuhkan setidaknya 34,53 GiB kosong.
+- **GGUF yang melebihi anggaran VRAM tetap dicoba.** Dalam contoh A10 dengan VRAM bebas 22,18 GiB dan anggaran bobot 19,18 GiB, berkas 33,53 GiB berselisih 14,35 GiB. [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/v1.3.0/tools/server/README.md) menentukan pembagian GPU dan RAM saat pemuatan. Selisih ini hanya perkiraan. RAM aktual juga bergantung pada arsitektur, konteks, cache, dan batas memori kontainer. Penggunaan RAM dapat memperlambat inferensi.
+- Jika terjadi CUDA OOM, coba `CONTEXT_SIZE=4096` dan `VRAM_RESERVE_MIB=4096` di `backend/.env`. Jika proses menerima `SIGKILL`, periksa batas RAM dan log OOM di ModelScope.
+
 ## Manfaat
 
-- **Hemat penyimpanan.** Server memilih satu varian GGUF berdasarkan VRAM bebas. Manifes mencatat revisi dan semua bagian yang diperlukan.
-- **Unduhan terverifikasi.** Skrip memeriksa ukuran, header GGUF, serta SHA-256 setiap berkas sebelum menyalakan inferensi.
+- **Satu perintah** untuk menyiapkan model dan membuka URL API. Server mengunduh satu varian dan memakai kembali berkas yang sudah terverifikasi.
 - **Akses terpisah.** Hanya API yang ditampilkan lewat tunnel. Proses llama.cpp memakai kunci internal berbeda dan mendengarkan di loopback.
 - **Konteks terukur.** Server memakai tokenizer model untuk memangkas giliran lama secara utuh. Instruksi sistem dan pesan terakhir dipertahankan.
 
-## Mulai di ModelScope
-
-Gunakan terminal Linux pada instance **NVIDIA A10 24 GB**. Siapkan Python 3.10+, modul `venv` dan `pip`, akses internet, serta ruang untuk satu varian model dan build CUDA. Untuk kompilasi, gunakan image CUDA *devel* yang menyediakan `nvcc`, `git`, `cmake`, `make`, dan compiler C++. Jika sudah ada binary CUDA yang kompatibel, isi `LLAMA_SERVER` di `backend/.env`.
-
-Di terminal pertama ModelScope, jalankan satu perintah dari direktori proyek.
-
-```bash
-bash backend/run.sh
-```
-
-Jika terminal sudah berada di folder `backend`, cukup jalankan `bash run.sh`. Skrip menjalankan tiga tahap berurutan dan berhenti jika ada yang gagal.
-
-1. `init` menyiapkan `.env` dan mempertahankan kunci yang sudah ada.
-2. `check` memeriksa GPU, ruang disk, dan akses ke berkas GGUF tanpa mengunduh bobot.
-3. `start` memeriksa ulang pilihan, menyiapkan [llama.cpp v1.3.0](https://github.com/ggml-org/llama.cpp/releases/tag/v1.3.0) dengan CUDA, mengunduh dan memverifikasi bobot, lalu menguji inferensi, template chat, dan tokenizer.
-
-Dependensi Python dipasang ke `.runtime/venv` saat pertama kali diperlukan. Tunggu pesan **API siap** dan biarkan terminal ini aktif. Tekan Ctrl+C untuk menghentikannya.
-
-Di terminal kedua, dari direktori proyek, tampilkan kunci pribadi lalu jalankan Quick Tunnel.
-
-```bash
-cd backend
-bash modelscope.sh key
-bash modelscope.sh tunnel
-```
-
-Simpan kunci dan URL HTTPS yang dicetak tunnel di konfigurasi server klien. Jangan membagikan kunci atau menaruhnya di JavaScript browser. Nama domain Quick Tunnel berubah saat proses diulang. Hentikan tunnel dengan Ctrl+C ketika selesai.
-
-| Pengaturan klien | Nilai |
-| --- | --- |
-| `BASE_URL` | Origin tunnel, misalnya `https://nama-acak.trycloudflare.com` |
-| `API_KEY` | Nilai dari `bash modelscope.sh key` |
-| `STREAM` | `auto` pada web Qwen Uncensored, atau `false` untuk Quick Tunnel |
-
-[Quick Tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/trycloudflare/) tidak mendukung SSE. Gunakan `stream: false` dan batasi panjang jawaban. Untuk streaming atau URL tetap, buat [Cloudflare Tunnel bernama](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel/) dengan origin `http://127.0.0.1:8000`. Pertahankan kunci Bearer. Jangan arahkan tunnel ke port internal `8081`. Tunnel membawa isi percakapan melalui infrastruktur Cloudflare.
+[Quick Tunnel](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/) memakai alamat sementara dan tidak mendukung SSE. Gunakan `stream: false` pada klien HTTP. Web Qwen Uncensored otomatis menggunakan JSON dengan `STREAM=auto`. Untuk streaming atau URL tetap, jalankan API lokal dengan `bash run.sh` dan arahkan [Cloudflare Tunnel bernama](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel/) ke `http://127.0.0.1:8000`. Pertahankan kunci Bearer. Jangan arahkan tunnel ke port internal `8081`. Isi percakapan melewati infrastruktur Cloudflare.
 
 ## API
 
@@ -110,9 +106,12 @@ Batas body 512 KiB. Server tidak memelihara sesi percakapan. Klien menyertakan r
 
 ## Operasi dan konfigurasi
 
+Untuk pemakaian biasa cukup `python server.py`. Perintah Bash tersedia bila ingin memeriksa satu tahap atau menjalankan API lokal secara terpisah.
+
 | Perintah dari direktori `backend` | Fungsi |
 | --- | --- |
-| `bash run.sh` | Menjalankan `init`, `check`, lalu `start` secara berurutan. |
+| `python server.py` | Menyiapkan backend, membuka Quick Tunnel, dan menampilkan URL serta API key di satu terminal. |
+| `bash run.sh` | Menjalankan `init`, `check`, lalu `start` untuk API lokal saja. |
 | `bash modelscope.sh init` | Membuat `.env` dan kunci acak sekali. |
 | `bash modelscope.sh key` | Menampilkan kunci di terminal pribadi. |
 | `bash modelscope.sh check` | Memeriksa metadata dan kapasitas tanpa mengunduh bobot. |
@@ -122,15 +121,16 @@ Batas body 512 KiB. Server tidak memelihara sesi percakapan. Klien menyertakan r
 | `bash modelscope.sh serve` | Memakai manifes, binary, dan bobot lokal yang sudah disiapkan di server, tanpa memeriksa Hub. |
 | `bash modelscope.sh tunnel` | Memeriksa kesiapan API dan membuka Quick Tunnel. Jika belum terpasang, mengunduh [cloudflared Linux amd64](https://github.com/cloudflare/cloudflared/releases/tag/2026.12.2) dan memeriksa SHA-256. |
 
-[backend/.env.examples](backend/.env.examples) memuat contoh lengkap dan opsi manual. Perintah `init` memakai [backend/.env.example](backend/.env.example) dengan nilai awal yang sama. Simpan rahasia hanya di `backend/.env`. Variabel lingkungan proses memiliki prioritas lebih tinggi. Mulai ulang backend setelah mengubah nilai.
+[backend/.env.examples](backend/.env.examples) memuat contoh lengkap dan opsi manual. Kedua cara menjalankan server memakai [backend/.env.example](backend/.env.example) dengan nilai awal yang sama. Simpan rahasia hanya di `backend/.env`. Variabel lingkungan proses memiliki prioritas lebih tinggi. Mulai ulang backend setelah mengubah nilai.
 
 - `PORT=8000` untuk API, `ENGINE_PORT=8081` untuk llama.cpp. Keduanya hanya di `127.0.0.1`.
 - `GPU_INDEX=0`, `CONTEXT_SIZE=8192` dan `BUILD_JOBS=4`. Jika memori terbatas, coba konteks `4096` atau kurangi paralelisme kompilasi.
-- `VRAM_RESERVE_MIB=auto` menyisihkan 3.072 MiB pada konteks awal. Nilai manual 1.536–8.192 MiB mengubah estimasi ruang yang bisa dipakai bobot. Verifikasi akhir tetap memakai uji inferensi.
-- `GGUF_QUANT=auto` mengutamakan `Q4_K_M` jika tersedia dan muat. `GGUF_FILE` memilih nama persis dari hasil `check` dan memiliki prioritas lebih tinggi. Untuk varian terbagi, pilih bagian pertama.
+- `GPU_LAYERS=auto` mengaktifkan `--fit on`. Nilai ini juga berlaku untuk `.env` lama. Untuk membatasi jumlah layer GPU secara manual, isi bilangan bulat 1–1.024, misalnya `GPU_LAYERS=16`. Mode manual menonaktifkan `--fit`.
+- `VRAM_RESERVE_MIB=auto` menyisihkan 3.072 MiB untuk estimasi awal pada konteks 8.192 token. Saat memuat, llama.cpp memperhitungkan alokasi aktual dengan target sisa VRAM 1.536 MiB. Nilai manual 1.536–8.192 MiB diterapkan pada estimasi dan target `--fit`.
+- `GGUF_QUANT=auto` mengutamakan `Q4_K_M` jika muat. Jika semua pilihan otomatis melebihi anggaran VRAM, skrip mencoba yang terkecil dari daftar kuantisasi yang didukung. `GGUF_FILE` memilih nama persis dari hasil `check` dan memiliki prioritas lebih tinggi. Untuk varian terbagi, pilih bagian pertama.
 - `MODEL_DIR=.runtime/models` dapat diarahkan ke volume persisten. Sediakan ruang tambahan untuk build dan cache.
 - `HF_TOKEN` hanya diperlukan bila repositori meminta izin. Jika memakai `HF_ENDPOINT` alternatif, gunakan origin HTTPS tepercaya tanpa token. Kepercayaan pada checksum bergantung pada sumber metadata.
-- Jika Hub menolak akses, berkas tidak lengkap, atau tidak ada varian yang muat, proses berhenti. Periksa nama repositori, jaringan, izin dan kapasitas sebelum mencoba kembali.
+- Jika Hub menolak akses, berkas tidak lengkap, atau pemeriksaan integritas gagal, proses berhenti. Periksa nama repositori, jaringan, izin dan kapasitas sebelum mencoba kembali.
 
 ## Pengujian tanpa GPU
 
@@ -140,4 +140,4 @@ Gunakan Python 3.10+ dengan `aiohttp` dari [requirements.txt](backend/requiremen
 python -m unittest discover -s tests -b
 ```
 
-Tes menggunakan metadata, byte contoh, dan proses inferensi tiruan di loopback. Pengujian ini tidak memverifikasi ketersediaan model atau kemampuan A10 menjalankan bobot sebenarnya.
+Tes memakai metadata, byte contoh, proses inferensi tiruan, dan simulasi tunnel di loopback. Pengujian ini tidak memverifikasi ketersediaan model atau kemampuan A10 menjalankan bobot sebenarnya.
