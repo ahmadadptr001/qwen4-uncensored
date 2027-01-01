@@ -7,6 +7,7 @@
 !/backend/.gitattributes
 !/backend/requirements.txt
 !/backend/modelscope.sh
+!/backend/run.sh
 !/backend/*.py
 !/backend/tests/
 /backend/tests/*

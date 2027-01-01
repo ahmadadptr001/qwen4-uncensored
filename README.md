@@ -15,23 +15,19 @@ Backend berdiri sendiri. Aplikasi web, klien terminal, atau layanan lain dapat m
 
 Gunakan terminal Linux pada instance **NVIDIA A10 24 GB**. Siapkan Python 3.10+, modul `venv` dan `pip`, akses internet, serta ruang untuk satu varian model dan build CUDA. Untuk kompilasi, gunakan image CUDA *devel* yang menyediakan `nvcc`, `git`, `cmake`, `make`, dan compiler C++. Jika sudah ada binary CUDA yang kompatibel, isi `LLAMA_SERVER` di `backend/.env`.
 
-Dari direktori proyek yang berisi README ini, jalankan di terminal pertama.
+Di terminal pertama ModelScope, jalankan satu perintah dari direktori proyek.
 
 ```bash
-cd backend
-bash modelscope.sh init
-bash modelscope.sh check
+bash backend/run.sh
 ```
 
-`check` memasang dependensi Python ke `.runtime/venv` saat pertama kali diperlukan, memeriksa GPU, membaca metadata repositori dan akses berkas, lalu mencetak ukuran dan pilihan yang muat. Pemeriksaan ini tidak mengunduh bobot. Ketersediaan model dan kompatibilitas arsitektur baru dapat dipastikan di server.
+Jika terminal sudah berada di folder `backend`, cukup jalankan `bash run.sh`. Skrip menjalankan tiga tahap berurutan dan berhenti jika ada yang gagal.
 
-Setelah pemeriksaan berhasil, jalankan perintah berikut di direktori yang sama.
+1. `init` menyiapkan `.env` dan mempertahankan kunci yang sudah ada.
+2. `check` memeriksa GPU, ruang disk, dan akses ke berkas GGUF tanpa mengunduh bobot.
+3. `start` memeriksa ulang pilihan, menyiapkan [llama.cpp v1.3.0](https://github.com/ggml-org/llama.cpp/releases/tag/v1.3.0) dengan CUDA, mengunduh dan memverifikasi bobot, lalu menguji inferensi, template chat, dan tokenizer.
 
-```bash
-bash modelscope.sh start
-```
-
-Perintah ini memeriksa ulang pilihan, menyiapkan [llama.cpp v1.3.0](https://github.com/ggml-org/llama.cpp/releases/tag/v1.3.0) dengan CUDA, mengambil bobot dari satu revisi, lalu menguji inferensi, template chat, dan tokenizer sebelum membuka API. Tunggu pesan **API siap**. Biarkan terminal ini aktif. Tekan Ctrl+C untuk menghentikannya.
+Dependensi Python dipasang ke `.runtime/venv` saat pertama kali diperlukan. Tunggu pesan **API siap** dan biarkan terminal ini aktif. Tekan Ctrl+C untuk menghentikannya.
 
 Di terminal kedua, dari direktori proyek, tampilkan kunci pribadi lalu jalankan Quick Tunnel.
 
@@ -116,6 +112,7 @@ Batas body 512 KiB. Server tidak memelihara sesi percakapan. Klien menyertakan r
 
 | Perintah dari direktori `backend` | Fungsi |
 | --- | --- |
+| `bash run.sh` | Menjalankan `init`, `check`, lalu `start` secara berurutan. |
 | `bash modelscope.sh init` | Membuat `.env` dan kunci acak sekali. |
 | `bash modelscope.sh key` | Menampilkan kunci di terminal pribadi. |
 | `bash modelscope.sh check` | Memeriksa metadata dan kapasitas tanpa mengunduh bobot. |

@@ -1,8 +1,10 @@
-"""Offline fixtures only. No model, GPU, CLI, or real Hub is accessed."""
+"""Offline fixtures only. No model, GPU, or real Hub is accessed."""
 
 import hashlib
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -43,6 +45,63 @@ PART = Part("qwen-Q4_K_M.gguf", len(PAYLOAD), DIGEST)
 GPU_FIXTURE = GPU("NVIDIA A10", 23028, 22500, 528, 3, 44, "GPU-example")
 CONFIG = Config(key="a" * 40)
 GROUP = Selection(REVISION, "Q4_K_M", (PART,))
+
+
+class LauncherTests(unittest.TestCase):
+    def setUp(self):
+        self.bash = shutil.which("bash")
+        if os.name == "nt" and (git := shutil.which("git")):
+            git_bash = Path(git).parent.parent / "bin" / "bash.exe"
+            if git_bash.is_file():
+                self.bash = str(git_bash)
+        if not self.bash:
+            self.skipTest("Bash tidak tersedia")
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.backend = Path(folder.name) / "mock backend"
+        self.backend.mkdir()
+        shutil.copyfile(ROOT / "run.sh", self.backend / "run.sh")
+        (self.backend / "modelscope.sh").write_text(
+            'echo "$@" >> steps\nif [[ "$1" == "$FAIL_STEP" ]]; then exit 42; fi\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+
+    def run_script(self, *, fail="", from_root=False, args=()):
+        result = subprocess.run(
+            [self.bash, "mock backend/run.sh" if from_root else "run.sh", *args],
+            cwd=self.backend.parent if from_root else self.backend,
+            env={**os.environ, "FAIL_STEP": fail},
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        steps = self.backend / "steps"
+        return (
+            result.returncode,
+            steps.read_text().splitlines() if steps.exists() else [],
+        )
+
+    def test_runs_from_project_root_and_backend(self):
+        self.assertEqual(
+            self.run_script(from_root=True), (0, ["init", "check", "start"])
+        )
+        self.assertEqual(self.run_script(), (0, ["init", "check", "start"] * 2))
+
+    def test_stops_on_failed_init(self):
+        self.assertEqual(self.run_script(fail="init"), (42, ["init"]))
+
+    def test_stops_on_failed_check(self):
+        self.assertEqual(self.run_script(fail="check"), (42, ["init", "check"]))
+
+    def test_forwards_start_exit_code(self):
+        self.assertEqual(
+            self.run_script(fail="start"), (42, ["init", "check", "start"])
+        )
+
+    def test_unexpected_arguments_cannot_start_a_download(self):
+        self.assertEqual(self.run_script(args=("check",)), (2, []))
 
 
 class ConfigTests(unittest.TestCase):
