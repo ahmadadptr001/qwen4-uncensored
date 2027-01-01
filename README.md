@@ -35,13 +35,40 @@ Jika tunnel terputus, skrip mencoba menyambungkannya kembali sambil mempertahank
 - **GGUF yang melebihi anggaran VRAM tetap dicoba.** Dalam contoh A10 dengan VRAM bebas 22,18 GiB dan anggaran bobot 19,18 GiB, berkas 33,53 GiB berselisih 14,35 GiB. [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/v1.3.0/tools/server/README.md) menentukan pembagian GPU dan RAM saat pemuatan. Selisih ini hanya perkiraan. RAM aktual juga bergantung pada arsitektur, konteks, cache, dan batas memori kontainer. Penggunaan RAM dapat memperlambat inferensi.
 - Jika terjadi CUDA OOM, coba `CONTEXT_SIZE=4096` dan `VRAM_RESERVE_MIB=4096` di `backend/.env`. Jika proses menerima `SIGKILL`, periksa batas RAM dan log OOM di ModelScope.
 
+## Konteks dan panjang jawaban
+
+[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) mendukung konteks bawaan **1.048.576 token**. Angka ini tercantum di [konfigurasi asli](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/config.json) sebagai `max_position_embeddings`. [chatrlabs](https://huggingface.co/chatrlabs/Qwen4-35B-A3B-Uncensored-GGUF) memakai model dasar tersebut dan memberi contoh `-c 16384` untuk chat teks. Kemampuan perangkat menjalankan konteks penuh bergantung pada memori yang tersedia untuk bobot, cache dan inferensi.
+
+- **Konteks** mencakup template, instruksi, riwayat, pesan terbaru, teks berpikir, dan jawaban akhir. Pada A10 setelan awalnya `CONTEXT_SIZE=8192`. Nilai yang diterima 2.048–1.048.576, kelipatan 256.
+- **Batas keluaran** `max_tokens` berlaku untuk satu generasi. Qwen menyarankan anggaran terpisah hingga 262.144 token untuk berpikir dan 131.072 untuk jawaban akhir pada sistem yang mendukungnya dengan konteks 1M. API ini memakai satu anggaran gabungan.
+- **Batas efektif** dihitung dengan tokenizer setelah template chat diterapkan. Misalnya, 8.192 token konteks dikurangi 2.000 token masukan dan cadangan 16 token menyisakan 6.176. Permintaan `max_tokens=6144` bisa dipenuhi utuh, sedangkan permintaan `8192` dibatasi ke 6.176. Model bisa berhenti lebih awal.
+
+Untuk mencoba 16.384 token sekali di terminal ModelScope, hentikan proses sebelumnya dengan Ctrl+C lalu jalankan dari direktori `backend`.
+
+```bash
+CONTEXT_SIZE=16384 python server.py
+```
+
+Setelah model siap, periksa `GET /v1/status`. Tingkatkan bertahap ke 32.768 jika penggunaan memori dan waktu respons masih sesuai kebutuhan. Simpan nilai yang stabil di `backend/.env` agar `python server.py` selalu memakainya. Menjalankan satu permintaan pendek hanya memastikan model dapat dimuat.
+
+| Bidang status | Makna |
+| --- | --- |
+| `context_requested` | Konteks yang diminta saat startup. |
+| `context_train` | Kapasitas dari metadata GGUF yang dilaporkan [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/v1.3.0/tools/server/server-context.cpp), atau `null` jika tidak tersedia. |
+| `context` | Jendela yang dipakai API. Dibatasi konfigurasi, ukuran slot dan kapasitas GGUF yang diketahui. |
+| `context_source` | `llama.cpp` jika ukuran slot tersedia, `config` jika hanya konfigurasi yang bisa dipakai. |
+| `max_output_tokens` | Nilai maksimum yang boleh diminta sebelum menghitung panjang masukan. |
+| `max_message_chars` dan `max_body_bytes` | Batas karakter per pesan dan jumlah byte per permintaan. |
+
 ## Manfaat
 
 - **Satu perintah** untuk menyiapkan model dan membuka URL API. Server mengunduh satu varian dan memakai kembali berkas yang sudah terverifikasi.
 - **Akses terpisah.** Hanya API yang ditampilkan lewat tunnel. Proses llama.cpp memakai kunci internal berbeda dan mendengarkan di loopback.
 - **Konteks terukur.** Server memakai tokenizer model untuk memangkas giliran lama secara utuh. Instruksi sistem dan pesan terakhir dipertahankan.
 
-[Quick Tunnel](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/) memakai alamat sementara dan tidak mendukung SSE. Gunakan `stream: false` pada klien HTTP. Web Qwen Uncensored otomatis menggunakan JSON dengan `STREAM=auto`. Untuk streaming atau URL tetap, jalankan API lokal dengan `bash run.sh` dan arahkan [Cloudflare Tunnel bernama](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel/) ke `http://127.0.0.1:8000`. Pertahankan kunci Bearer. Jangan arahkan tunnel ke port internal `8081`. Isi percakapan melewati infrastruktur Cloudflare.
+[Quick Tunnel](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/) memakai alamat sementara dan tidak mendukung SSE. Dengan `STREAM=auto`, web memakai [WebSocket](https://developers.cloudflare.com/cloudflare-one/faq/cloudflare-tunnels-faq/) untuk Quick Tunnel dan SSE untuk koneksi langsung atau domain tetap. Matikan **Stream** untuk menerima jawaban sekaligus sebagai JSON. Jika koneksi WebSocket gagal sebelum pesan dikirim, web dapat memakai JSON tanpa mengirim permintaan dua kali.
+
+Untuk URL tetap, jalankan API lokal dengan `bash run.sh` dan arahkan [Cloudflare Tunnel bernama](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel/) ke `http://127.0.0.1:8000`. Pertahankan kunci Bearer. Jangan arahkan tunnel ke port internal `8081`. Isi percakapan melewati infrastruktur Cloudflare.
 
 ## API
 
@@ -53,6 +80,7 @@ Semua endpoint selain `/health` mewajibkan `Authorization: Bearer <API_KEY>`. Gu
 | GET | `/v1/models` | Daftar model. ID yang digunakan adalah `Qwen4-35B-A3B`. |
 | GET | `/v1/status` | Status siap atau sibuk, GPU, VRAM dalam MiB, beban dalam persen, suhu °C, kuantisasi, konteks, revisi dan berkas. |
 | POST | `/v1/chat/completions` | Chat teks bergaya OpenAI, respons JSON atau SSE. |
+| GET dengan Upgrade | `/v1/chat/stream` | WebSocket terautentikasi untuk streaming satu jawaban. |
 
 ### Contoh penggunaan
 
@@ -82,25 +110,38 @@ curl -sS "$BASE_URL/v1/chat/completions" \
 
 Teks jawaban JSON ada di `choices[0].message.content`. Untuk streaming langsung atau lewat tunnel bernama, gunakan `curl -N` dan ubah `stream` ke `true`. Gabungkan `choices[0].delta.content` pada setiap event hingga `data: [DONE]`. Tangani event `error` jika inferensi terputus.
 
+### Berpikir dan Stream
+
+Aktifkan **Berpikir** atau kirim `"thinking": true`. Jika template model mendukungnya, [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/v1.3.0/tools/server/README.md) mengirim teks tambahan di `choices[0].message.reasoning_content` untuk JSON dan `choices[0].delta.reasoning_content` untuk streaming. Jawaban akhir tetap di `content`. Keduanya memakai batas `max_tokens` yang sama. Jika jawaban terpotong saat berpikir, naikkan batas token atau matikan **Berpikir**.
+
+`GET /v1/status` menampilkan `"streaming": ["sse", "websocket"]` pada backend ini. Untuk klien WebSocket, gunakan langkah berikut dari proses yang dapat menyimpan kunci dengan aman.
+
+1. Buka `wss://<host>/v1/chat/stream` dengan header `Authorization: Bearer <API_KEY>` saat handshake. Jangan masukkan API key ke URL.
+2. Kirim satu pesan teks JSON dengan parameter chat yang sama seperti contoh di atas, `"stream": true`, dalam 12 detik. Batas byte mengikuti `max_body_bytes`.
+3. Baca pesan pembuka `{"type":"start","trimmed":false,"max_tokens":256}` dan setiap potongan JSON berikutnya. Gabungkan `delta.reasoning_content` dan `delta.content` secara terpisah hingga pesan teks `[DONE]`. Nilai `trimmed` menunjukkan apakah riwayat dipangkas dan `max_tokens` menunjukkan batas efektif.
+4. Jika ada objek `error` atau koneksi ditutup sebelum `[DONE]`, anggap respons terputus. Untuk membatalkan generasi, tutup soket. Buka koneksi baru untuk giliran berikutnya.
+
 ### Parameter chat
 
 | Bidang | Aturan |
 | --- | --- |
-| `messages` | Wajib. Maksimal 80 pesan teks, ditambah satu `system` opsional di awal. Giliran `user` dan `assistant` bergantian, diakhiri `user`. Maksimal 24.000 karakter per pesan. |
+| `messages` | Wajib. Maksimal 80 pesan teks, ditambah satu `system` opsional di awal. Giliran `user` dan `assistant` bergantian, diakhiri `user`. Batas karakter per pesan adalah nilai terbesar antara 24.000 dan empat kali konteks aktif. |
 | `model` | Opsional. Default `Qwen4-35B-A3B`. |
 | `temperature` | 0–2, default 0,7. |
 | `top_p` | 0,05–1, default 0,9. |
-| `max_tokens` | 1 hingga nilai terkecil antara 4.096 dan separuh konteks. Default 1.024. |
+| `max_tokens` | 1 hingga `max_output_tokens` dari `/v1/status`. Default 1.024, otomatis disesuaikan dengan sisa konteks. |
 | `thinking` | Boolean, default `false`. Diteruskan ke template model sebagai `enable_thinking`. Efeknya bergantung pada template. |
 | `stream` | Boolean, default `false`. |
 
-Batas body 512 KiB. Server tidak memelihara sesi percakapan. Klien menyertakan riwayat pada setiap permintaan. Header `X-Context-Trimmed: 1` berarti sebagian giliran lama dilewati. Satu GPU melayani satu generasi dalam satu waktu.
+Batas body adalah nilai terbesar antara 512 KiB dan delapan kali `CONTEXT_SIZE` dalam byte. Server tidak memelihara sesi percakapan. Klien menyertakan riwayat pada setiap permintaan. Satu GPU melayani satu generasi dalam satu waktu.
+
+Backend menyisakan ruang hingga 1.024 token untuk keluaran, atau kurang bila `max_tokens` lebih kecil. Jika perlu, giliran lama dipangkas secara utuh. Instruksi sistem dan pesan terbaru selalu dipertahankan. Sisa ruang dapat digunakan hingga `max_tokens`. Bila tidak ada ruang untuk satu token keluaran pun, API mengirim `422`. Pada JSON dan SSE, `X-Context-Trimmed: 1` menandakan pemangkasan riwayat dan `X-Max-Tokens-Effective` memberi batas keluaran efektif.
 
 | Kode | Tindakan |
 | --- | --- |
 | `400` / `415` | Periksa JSON, tipe konten, role dan parameter. |
 | `401` | Cocokkan kunci Bearer dengan nilai di server. |
-| `413` / `422` | Pendekkan pesan, riwayat, atau batas token. |
+| `413` / `422` | Pendekkan pesan atau instruksi sistem dan periksa batas ukuran permintaan. |
 | `429` | Tunggu slot GPU tersedia. Perhatikan header `Retry-After`. |
 | `502` / `503` / `504` | Periksa log CUDA, kompatibilitas model, kesiapan inferensi, dan batas waktu. |
 

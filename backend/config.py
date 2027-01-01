@@ -14,6 +14,8 @@ REPO = "chatrlabs/Qwen4-35B-A3B-Uncensored-GGUF"
 MODEL = "Qwen4-35B-A3B"
 HUB = "https://huggingface.co"
 MIB = 1024 * 1024
+# https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/config.json
+NATIVE_CONTEXT = 1_048_576
 
 
 class SetupError(Exception):
@@ -114,7 +116,7 @@ class Config:
             raise SetupError(
                 "HF_TOKEN hanya boleh dikirim ke huggingface.co. Kosongkan untuk mirror publik."
             )
-        context = number("CONTEXT_SIZE", 8192, 2048, 16384)
+        context = number("CONTEXT_SIZE", 8192, 2048, NATIVE_CONTEXT)
         if context % 256:
             raise SetupError("CONTEXT_SIZE harus kelipatan 256.")
         return cls(

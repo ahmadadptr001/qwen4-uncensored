@@ -146,10 +146,20 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config.context, 8192)
         self.assertEqual(config.model_dir, self.folder / ".runtime" / "models")
 
+    def test_context_accepts_native_range(self):
+        for n in [2048, 16384, 32768, 131072, 1_048_576]:
+            with (
+                self.subTest(context=n),
+                patch.dict(os.environ, {"CONTEXT_SIZE": str(n)}),
+            ):
+                config = Config.load(self.folder)
+                self.assertEqual(config.context, n)
+
     def test_rejects_invalid_config(self):
         for changes in [
             {"PORT": "8081"},
-            {"CONTEXT_SIZE": "16385"},
+            {"CONTEXT_SIZE": "1048832"},
+            {"CONTEXT_SIZE": "1792"},
             {"CONTEXT_SIZE": "2305"},
             {"GPU_LAYERS": "all"},
             {"GPU_LAYERS": "0"},

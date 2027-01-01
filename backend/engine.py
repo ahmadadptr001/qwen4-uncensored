@@ -156,6 +156,8 @@ def command(config: Config, group: Selection, binary: Path, key_file: Path):
         str(key_file),
         "--no-webui",
         "--jinja",
+        "--reasoning-format",
+        "deepseek",
         "--parallel",
         "1",
         "--ctx-size",

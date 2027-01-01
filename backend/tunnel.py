@@ -95,9 +95,10 @@ def banner(config: Config, url: str, verified: bool):
     )
     print(
         f"\nQwen Uncensored · {status}\n"
-        f"Model   {MODEL}  ·  konteks {config.context} token\n"
+        f"Model   {MODEL}  ·  konteks diminta {config.context} token\n"
         f"API     http://127.0.0.1:{config.port}\n"
         f"Health  {url}/health\n"
+        f"Status  {url}/v1/status\n"
         f"Chat    {url}/v1/chat/completions\n"
         "\nSalin tiga baris berikut ke frontend/.env. Rahasiakan API_KEY.\n\n"
         f"BASE_URL={url}\n"

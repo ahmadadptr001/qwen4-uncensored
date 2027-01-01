@@ -1,4 +1,5 @@
 import asyncio
+import json
 import unittest
 from unittest.mock import Mock, patch
 
@@ -12,6 +13,7 @@ from fake_engine import DEVICE, ENGINE_KEY, GROUP, TEST_KEY, start_stack
 
 MESSAGES = [{"role": "user", "content": "Halo"}]
 CHAT = "/v1/chat/completions"
+SOCKET = "/v1/chat/stream"
 AUTH = {"Authorization": "Bearer " + TEST_KEY}
 
 
@@ -40,11 +42,28 @@ class ContextTests(unittest.IsolatedAsyncioTestCase):
         payload = validate({"messages": MESSAGES}, 2048)
 
         async def count(*args):
-            return 2000
+            return 2032
 
         with self.assertRaises(ApiError) as caught:
             await fit_context(payload, 2048, count)
         self.assertEqual(caught.exception.status, 422)
+
+    async def test_native_ceiling_with_large_prompt_uses_counted_tokens(self):
+        # No model or megabyte-scale tokenizer response required for this check.
+        context = 1_048_576
+        payload = validate(
+            {
+                "messages": [{"role": "user", "content": "a" * 100_000}],
+                "max_tokens": context,
+            },
+            context,
+        )
+
+        async def count(*_):
+            return 900_000
+
+        self.assertFalse(await fit_context(payload, context, count))
+        self.assertEqual(payload["max_tokens"], 148_560)
 
     def test_rejects_invalid_roles_and_options(self):
         bad = [
@@ -65,7 +84,7 @@ class ContextTests(unittest.IsolatedAsyncioTestCase):
             {"thinking": 1},
             {"max_tokens": 0},
             {"max_tokens": True},
-            {"max_tokens": 1025},
+            {"max_tokens": 2049},
             {"temperature": float("nan")},
             {"temperature": 5},
             {"top_p": -1},
@@ -124,6 +143,9 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(data["ready"])
                 self.assertEqual(data["gpu"], "NVIDIA A10")
                 self.assertEqual(data["context"], 2048)
+                self.assertEqual(data["max_output_tokens"], 2048)
+                self.assertEqual(data["max_message_chars"], 24000)
+                self.assertEqual(data["max_body_bytes"], 512 * 1024)
                 self.assertNotIn(TEST_KEY, await resp.text())
         self.metrics.assert_called_once()
         async with self.client.get("/v1/models", headers=AUTH) as resp:
@@ -167,6 +189,94 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(stream.endswith("data: [DONE]\n\n"))
             self.assertNotIn("error", stream)
 
+    async def test_thinking_matches_in_json_sse_and_websocket(self):
+        async with await self.send(thinking=True) as response:
+            message = (await response.json())["choices"][0]["message"]
+        self.assertEqual(message["reasoning_content"], "Catatan uji <b>aman</b>.")
+        async with await self.send(stream=True, thinking=True) as response:
+            events = [
+                json.loads(line[6:])
+                for line in (await response.text()).splitlines()
+                if line.startswith("data: ") and line != "data: [DONE]"
+            ]
+        async with self.client.ws_connect(SOCKET, headers=AUTH) as ws:
+            await ws.send_json({"messages": MESSAGES, "thinking": True})
+            self.assertEqual(
+                await ws.receive_json(),
+                {"type": "start", "trimmed": False, "max_tokens": 1024},
+            )
+            frames = [msg.data async for msg in ws]
+        self.assertEqual(frames[-1], "[DONE]")
+        self.assertEqual([json.loads(frame) for frame in frames[:-1]], events)
+        deltas = [item["choices"][0]["delta"] for item in events if item["choices"]]
+        self.assertEqual(
+            "".join(d.get("reasoning_content", "") for d in deltas),
+            message["reasoning_content"],
+        )
+        self.assertEqual(
+            "".join(d.get("content", "") for d in deltas), message["content"]
+        )
+        self.assertEqual(events[-1]["usage"]["completion_tokens"], 5)
+        self.assertTrue(self.fake.history[-1]["stream_options"]["include_usage"])
+        self.assertEqual(set(self.fake.auth), {"Bearer " + ENGINE_KEY})
+
+    async def test_socket_auth_and_input_checks_precede_generation(self):
+        for headers in [{}, {"Authorization": "Bearer bad"}]:
+            with self.assertRaises(aiohttp.WSServerHandshakeError) as caught:
+                await self.client.ws_connect(SOCKET, headers=headers)
+            self.assertEqual(caught.exception.status, 401)
+        async with self.client.get(SOCKET, headers=AUTH) as res:
+            self.assertEqual(res.status, 400)
+        for data in [
+            "bad",
+            "[]",
+            '{"messages":[]}',
+            '{"stream":false}',
+            '{"messages":[{"role":"user","content":"ok"}],"thinking":3}',
+        ]:
+            async with self.client.ws_connect(SOCKET, headers=AUTH) as ws:
+                await ws.send_str(data)
+                self.assertEqual((await ws.receive_json())["error"]["code"], 400)
+        self.assertFalse(self.fake.history)
+
+    async def test_socket_cancel_before_first_token_and_same_gpu_lock(self):
+        async with self.client.ws_connect(SOCKET, headers=AUTH) as ws:
+            await ws.send_json({"messages": [{"role": "user", "content": "busy"}]})
+            await asyncio.wait_for(self.fake.processing.wait(), timeout=2)
+            async with await self.send() as resp:
+                self.assertEqual(resp.status, 429)
+            async with self.client.ws_connect(SOCKET, headers=AUTH) as other:
+                await other.send_json({"messages": MESSAGES})
+                self.assertEqual((await other.receive_json())["error"]["code"], 429)
+        try:
+            await asyncio.wait_for(self.fake.cancelled.wait(), timeout=2)
+            async with await self.send() as resp:
+                self.assertEqual(resp.status, 200)
+        finally:
+            self.fake.release.set()
+
+    async def test_socket_trimming_and_no_extra_thoughts_when_disabled(self):
+        history = [
+            {"role": "user", "content": "a" * 1400},
+            {"role": "assistant", "content": "b"},
+        ]
+        async with self.client.ws_connect(SOCKET, headers=AUTH) as ws:
+            await ws.send_json({"messages": history + MESSAGES, "stream": True})
+            self.assertTrue((await ws.receive_json())["trimmed"])
+            events = [msg.data async for msg in ws]
+            self.assertNotIn("reasoning_content", "".join(events))
+            self.assertEqual(events[-1], "[DONE]")
+        self.assertEqual(self.fake.history[-1]["messages"], MESSAGES)
+
+    async def test_socket_upstream_error_never_looks_complete(self):
+        for text in ["broken", "upstream-error", "wrong-type"]:
+            async with self.client.ws_connect(SOCKET, headers=AUTH) as ws:
+                await ws.send_json({"messages": [{"role": "user", "content": text}]})
+                frames = [msg.data async for msg in ws]
+                self.assertNotIn("[DONE]", frames)
+                self.assertNotIn("secret", "".join(frames))
+                self.assertEqual(json.loads(frames[-1])["error"]["code"], 502)
+
     async def test_interrupted_stream(self):
         async with await self.send("broken", stream=True) as resp:
             self.assertIn('data: {"error"', await resp.text())
@@ -193,7 +303,101 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(resp.headers["X-Context-Trimmed"], "1")
             self.assertEqual(self.fake.history[-1]["messages"], MESSAGES)
         async with await self.send("y" * 1500) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.headers["X-Max-Tokens-Effective"], "532")
+            self.assertEqual(self.fake.history[-1]["max_tokens"], 532)
+        async with await self.send("y" * 2032) as resp:
             self.assertEqual(resp.status, 422)
+
+    async def test_output_above_4096_across_transports(self):
+        stack = await start_stack(context=8192)
+        self.addAsyncCleanup(stack.engine.close)
+        self.addAsyncCleanup(stack.api.close)
+        body = {
+            "messages": [{"role": "user", "content": "many-tokens"}],
+            "max_tokens": 6144,
+        }
+        async with aiohttp.ClientSession(
+            base_url=str(stack.api.make_url("/")), headers=AUTH
+        ) as client:
+            async with client.post(CHAT, json=body) as reply:
+                result = await reply.json()
+                self.assertEqual(reply.headers["X-Max-Tokens-Effective"], "6144")
+                self.assertEqual(result["usage"]["completion_tokens"], 4500)
+                self.assertEqual(
+                    result["choices"][0]["message"]["content"], "x " * 4500
+                )
+            async with client.post(CHAT, json={**body, "stream": True}) as reply:
+                self.assertEqual(reply.headers["X-Max-Tokens-Effective"], "6144")
+                chunks = [
+                    line[6:]
+                    for line in (await reply.text()).splitlines()
+                    if line.startswith("data: ")
+                ]
+            async with client.ws_connect(SOCKET) as ws:
+                await ws.send_json(body)
+                self.assertEqual((await ws.receive_json())["max_tokens"], 6144)
+                self.assertEqual([msg.data async for msg in ws], chunks)
+            self.assertEqual(chunks[-1], "[DONE]")
+            self.assertEqual(json.loads(chunks[-2])["usage"]["completion_tokens"], 4500)
+            self.assertEqual(
+                "".join(
+                    json.loads(chunk)["choices"][0]["delta"]["content"]
+                    for chunk in chunks[:-2]
+                ),
+                "x " * 4500,
+            )
+            self.assertEqual([p["max_tokens"] for p in stack.fake.history], [6144] * 3)
+            async with client.post(CHAT, json={**body, "max_tokens": 8193}) as reply:
+                self.assertEqual(reply.status, 400)
+
+    async def test_large_ceiling_keeps_history_and_reports_remaining_space(self):
+        messages = [
+            {"role": "user", "content": "old"},
+            {"role": "assistant", "content": "answer"},
+        ] + MESSAGES
+        available = 2048 - 16 - len("old answer Halo")
+        async with self.client.ws_connect(SOCKET, headers=AUTH) as ws:
+            await ws.send_json({"messages": messages, "max_tokens": 2048})
+            start = await ws.receive_json()
+            self.assertFalse(start["trimmed"])
+            self.assertEqual(start["max_tokens"], available)
+            self.assertEqual(self.fake.history[-1]["messages"], messages)
+            self.assertEqual(self.fake.history[-1]["max_tokens"], available)
+
+    async def test_runtime_size_and_gguf_metadata(self):
+        for info, active, trained in [
+            ({"meta": {"n_ctx": 1024, "n_ctx_train": 1048576}}, 1024, 1048576),
+            ({"context_length": 1536}, 1536, None),
+            ({"meta": {"n_ctx": 8192, "n_ctx_train": 32768}}, 2048, 32768),
+            ({"meta": {"n_ctx": 8192, "n_ctx_train": 1792}}, 1792, 1792),
+            ({"meta": {"n_ctx": True, "n_ctx_train": "bad"}}, 2048, None),
+            (None, 2048, None),
+        ]:
+            self.fake.metadata = info
+            app = create_app(self.stack.config, GROUP, ENGINE_KEY, verify_template=True)
+            async with (
+                TestServer(app) as server,
+                aiohttp.ClientSession(
+                    base_url=str(server.make_url("/")), headers=AUTH
+                ) as client,
+            ):
+                async with client.get("/v1/status") as resp:
+                    status = await resp.json()
+                    self.assertEqual(status["context"], active)
+                    self.assertEqual(status["context_train"], trained)
+                    self.assertEqual(
+                        status["context_source"],
+                        "config"
+                        if info is None or trained is None and active == 2048
+                        else "llama.cpp",
+                    )
+                    self.assertEqual(status["context_requested"], 2048)
+                    self.assertEqual(status["max_output_tokens"], active)
+                async with client.post(
+                    CHAT, json={"messages": MESSAGES, "max_tokens": active + 1}
+                ) as resp:
+                    self.assertEqual(resp.status, 400)
 
     async def test_errors_do_not_leak_details(self):
         for text in ["upstream-error", "wrong-type"]:
@@ -239,5 +443,5 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
     async def test_template_and_tokenizer_checked_on_startup(self):
         app = create_app(self.stack.config, GROUP, ENGINE_KEY, verify_template=True)
         async with TestServer(app):
-            self.assertEqual(self.fake.auth, ["Bearer " + ENGINE_KEY] * 2)
+            self.assertEqual(self.fake.auth, ["Bearer " + ENGINE_KEY] * 3)
             self.assertEqual(self.fake.history, [])
