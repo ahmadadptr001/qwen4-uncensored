@@ -6,7 +6,7 @@ Backend berdiri sendiri. Aplikasi web, klien terminal, atau layanan lain dapat m
 
 ## Jalankan di ModelScope
 
-Web tetap di laptop. Backend menggunakan **`https://api.syntra.fun`** melalui Cloudflare Named Tunnel. Konektor di notebook meneruskan lalu lintas ke `http://127.0.0.1:8000`. Port internal `8081` hanya untuk llama.cpp. Bila menggunakan domain sendiri, ubah `TUNNEL_HOSTNAME` dan `TUNNEL_NAME` di `backend/.env` sebelum memulai.
+Web tetap di laptop. Backend menggunakan **`https://ai.syntra.fun`** melalui Cloudflare Named Tunnel. Konektor di notebook meneruskan lalu lintas ke `http://127.0.0.1:8000`. Port internal `8081` hanya untuk llama.cpp. Bila menggunakan domain sendiri, ubah `TUNNEL_HOSTNAME` dan `TUNNEL_NAME` di `backend/.env` sebelum memulai.
 
 Buka terminal pribadi di folder `backend` pada server ModelScope. Cukup jalankan satu perintah.
 
@@ -16,11 +16,17 @@ python server.py
 
 Skrip membuat `backend/.env` dan kunci acak jika diperlukan. Kunci yang sudah ada tetap dipakai. Pada berkas yang masih menggunakan template lama dengan `CONTEXT_SIZE=8192`, nilai bawaan itu diperbarui sekali ke `1048576`. Berkas kustom dan nilai lain dipertahankan. Setelah menyiapkan dependensi di `.runtime/venv`, skrip memeriksa GPU, port, ruang disk, dan ketersediaan berkas di Hub.
 
+### Memperbarui instalasi lama
+
+Di folder `backend` ModelScope jalankan `git pull --ff-only origin main`, lalu `python server.py`. Skrip mengganti hostname bawaan lama `api.syntra.fun` di `backend/.env` dengan `ai.syntra.fun` bila tidak ada token konektor manual dan nama tunnel masih `qwen-syntra` atau `syntra`. API key, bobot, dan cache token lama tetap tersimpan. Cache token lama tidak digunakan untuk domain baru.
+
+Gunakan tunnel khusus `qwen-syntra`. Jika `TUNNEL_TOKEN` lama terisi, kosongkan nilai itu di konfigurasi atau lingkungan sebelum migrasi. Pastikan tidak ada variabel lingkungan yang memaksa hostname lama. Jangan menyalin token dari tunnel bersama. Gunakan User API Token terbatas pada penyiapan pertama untuk membuat tunnel dan CNAME baru. Skrip tidak memindahkan alamat lama.
+
 ### Penyiapan Cloudflare pertama kali
 
 Pilih salah satu cara berikut di terminal privat. Jangan tempelkan password Cloudflare, token, maupun API key ke chat atau GitHub.
 
-**Jika sudah ada tunnel khusus untuk API ini**, buka [Networking → Tunnels](https://dash.cloudflare.com/?to=/:account/tunnels). Pilih tunnel dan periksa tab **Routes**. Pastikan hanya ada satu aplikasi dengan hostname `api.syntra.fun`, path kosong, dan Service URL `http://127.0.0.1:8000`. Jika memakai port kustom, sesuaikan dengan `PORT`.
+**Jika sudah ada tunnel khusus untuk API ini**, buka [Networking → Tunnels](https://dash.cloudflare.com/?to=/:account/tunnels). Pilih tunnel dan periksa tab **Routes**. Pastikan hanya ada satu aplikasi dengan hostname `ai.syntra.fun`, path kosong, dan Service URL `http://127.0.0.1:8000`. Jika memakai port kustom, sesuaikan dengan `PORT`.
 
 - Di **Overview → Tunnel token**, klik **Copy**. Tempel seluruh [Tunnel Token](https://developers.cloudflare.com/tunnel/reference/tunnel-tokens/) berawalan `eyJ…` pada prompt pertama di ModelScope. Jika dashboard menampilkan perintah instalasi, ambil hanya nilai tokennya.
 - Skrip menjalankan konektor tanpa akses API pengelolaan. Token ini tidak bisa dipakai skrip untuk memeriksa atau mengubah daftar rute. Periksa daftar tersebut dulu di dashboard. Menjalankan konektor untuk tunnel yang dipakai beberapa aplikasi dapat meneruskan trafik aplikasi lain ke notebook.
@@ -34,9 +40,9 @@ Pilih salah satu cara berikut di terminal privat. Jangan tempelkan password Clou
 | Zone | Zone | Read |
 | Zone | DNS | Edit |
 
-Pilih masa berlaku singkat, lalu **Continue to summary → Create token → Copy**. Tempel nilai lengkap `cfut_…` di prompt pertama. [Token hanya ditampilkan sekali](https://developers.cloudflare.com/fundamentals/api/get-started/create-token/). Terminal menyembunyikan input. Skrip [memeriksa status User API Token](https://developers.cloudflare.com/api/user/tokens/methods/verify/), mencari ID akun dan zona, lalu membaca DNS khusus `api.syntra.fun`.
+Pilih masa berlaku singkat, lalu **Continue to summary → Create token → Copy**. Tempel nilai lengkap `cfut_…` di prompt pertama. [Token hanya ditampilkan sekali](https://developers.cloudflare.com/fundamentals/api/get-started/create-token/). Terminal menyembunyikan input. Skrip [memeriksa status User API Token](https://developers.cloudflare.com/api/user/tokens/methods/verify/), mencari ID akun dan zona, lalu membaca DNS khusus `ai.syntra.fun`.
 
-- Bila DNS sudah berupa [CNAME Proxied ke `<UUID>.cfargotunnel.com`](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/routing-to-tunnel/dns/), skrip memakai tunnel dari UUID tersebut, termasuk jika namanya berbeda dari `TUNNEL_NAME`.
+- Bila DNS sudah berupa [CNAME Proxied ke `<UUID>.cfargotunnel.com`](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/routing-to-tunnel/dns/), skrip memeriksa UUID dan konfigurasi rutenya. Untuk `ai.syntra.fun`, nama tunnel harus sesuai dengan `TUNNEL_NAME`. Bila namanya berbeda atau ada aplikasi lain di tunnel tersebut, skrip berhenti sebelum mengambil token konektor.
 - Bila DNS belum ada, skrip mencari tunnel `qwen-syntra` lalu membuatnya jika diperlukan. Skrip mengisi rute kosong ke API lokal, memakai aturan terakhir `http_status:404`, dan membuat CNAME Proxied jika belum ada.
 - Bila ada record lain, rute untuk aplikasi lain, atau tujuan yang berbeda, skrip berhenti. Periksa **DNS → Records** dan **Networking → Tunnels → Routes**. Periksa pemilik dan fungsi record lama sebelum mengubahnya. Skrip tidak menghapus record, mengganti nameserver, atau mengalihkan alamat utama `syntra.fun`.
 
@@ -50,7 +56,7 @@ Pesan kegagalan mencantumkan tahap, status HTTP dan kode numerik Cloudflare bila
 | --- | --- |
 | Memeriksa User API Token | Periksa nilai dari **Copy** dan masa berlaku. ID token, akun atau zona tidak bisa dipakai sebagai token. |
 | Mencari zona | Pastikan kebijakan zona mencakup `syntra.fun` dan izin Zone Read. |
-| Membaca DNS atau membuat CNAME | Periksa DNS Edit untuk zona itu dan apakah record `api` sudah dipakai. |
+| Membaca DNS atau membuat CNAME | Periksa DNS Edit untuk zona itu dan apakah record `ai` sudah dipakai. |
 | Membaca atau membuat tunnel, rute, atau mengambil Tunnel Token | Periksa Cloudflare Tunnel Edit pada akun tempat zona dan tunnel berada. |
 | User API Token aktif tetapi permintaan berikutnya ditolak | Periksa [Client IP address filtering](https://developers.cloudflare.com/fundamentals/api/how-to/restrict-tokens/) untuk IP keluar ModelScope. Filter IP tidak diterapkan pada endpoint verifikasi token. |
 
@@ -63,7 +69,7 @@ Skrip menyiapkan [llama.cpp dengan CUDA](https://github.com/ggml-org/llama.cpp/r
 Salin tiga baris dari terminal ke `frontend/.env` di laptop. Gunakan nilai `API_KEY` milik backend. Kedua token Cloudflare tetap di server.
 
 ```dotenv
-BASE_URL=https://api.syntra.fun
+BASE_URL=https://ai.syntra.fun
 API_KEY=ganti-dengan-kunci-dari-terminal-server
 STREAM=auto
 ```
@@ -207,7 +213,7 @@ Untuk pemakaian biasa cukup `python server.py`. Perintah Bash tersedia bila ingi
 [backend/.env.examples](backend/.env.examples) memuat contoh lengkap dan opsi manual. Kedua cara menjalankan server memakai [backend/.env.example](backend/.env.example) dengan nilai awal yang sama. Jangan menyimpan rahasia di berkas contoh. Gunakan input tersembunyi, secret lingkungan, atau `backend/.env` lokal sesuai jenis kunci. Variabel lingkungan proses memiliki prioritas lebih tinggi. Mulai ulang backend setelah mengubah nilai.
 
 - `PORT=8000` untuk API, `ENGINE_PORT=8081` untuk llama.cpp. Keduanya hanya di `127.0.0.1`.
-- `TUNNEL_MODE=named`, `TUNNEL_HOSTNAME=api.syntra.fun` dan `TUNNEL_NAME=qwen-syntra` juga berlaku untuk `.env` lama. Gunakan satu subdomain langsung dari zona Cloudflare, tanpa protokol, path, atau port. Konektor berjalan langsung tanpa `systemd`.
+- `TUNNEL_MODE=named`, `TUNNEL_HOSTNAME=ai.syntra.fun` dan `TUNNEL_NAME=qwen-syntra` menjadi nilai bawaan untuk instalasi baru dan lama. Gunakan satu subdomain langsung dari zona Cloudflare, tanpa protokol, path, atau port. Konektor berjalan langsung tanpa `systemd`.
 - Untuk pemakaian tanpa prompt, sediakan `CLOUDFLARE_API_TOKEN` lewat secret lingkungan saat penyiapan pertama saja. Untuk rute yang sudah siap, `TUNNEL_TOKEN` dari lingkungan atau `backend/.env` mengambil prioritas atas cache dan menonaktifkan konfigurasi otomatis. Kosongkan nilai itu sebelum menggunakan `--setup` untuk mengulang penyiapan otomatis.
 - `GPU_INDEX=0`, `CONTEXT_SIZE=1048576` dan `BUILD_JOBS=4`.
 - `KV_CACHE_TYPE=auto` memilih `q8_0` dengan Flash Attention untuk konteks mulai 131.072 token dan `f16` di bawahnya. Pada konteks panjang, `--cache-ram 0` menonaktifkan penyimpanan salinan prompt lama di RAM. [Opsi llama.cpp](https://github.com/ggml-org/llama.cpp/blob/v1.3.0/tools/server/README.md) juga dapat dipilih manual dengan `KV_CACHE_TYPE=q8_0`, `q4_0`, atau `f16`. Kuantisasi cache mengurangi kebutuhan memori dan dapat mengubah hasil. Kuantisasi bobot GGUF tetap terpisah.

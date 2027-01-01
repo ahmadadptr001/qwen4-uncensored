@@ -10,7 +10,7 @@ import runpy
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, call, patch
@@ -33,7 +33,7 @@ URL = "https://round-leaf-test-case.trycloudflare.com"
 ACCOUNT = "a" * 32
 ZONE_ID = "b" * 32
 ID = "12345678-1234-4000-a000-abcdef123456"
-HOST = "api.syntra.fun"
+HOST = "ai.syntra.fun"
 ZONE = {
     "name": "syntra.fun",
     "id": ZONE_ID,
@@ -46,7 +46,7 @@ RECORD = {
     "content": ID + ".cfargotunnel.com",
     "proxied": True,
 }
-TUNNEL = {"id": ID, "name": "existing-tunnel", "config_src": "cloudflare"}
+TUNNEL = {"id": ID, "name": "qwen-syntra", "config_src": "cloudflare"}
 ROUTE = {"hostname": HOST, "service": "http://127.0.0.1:8000", "originRequest": {}}
 FALLBACK = {"service": "http_status:404"}
 RULES = {"ingress": [ROUTE, FALLBACK]}
@@ -390,7 +390,7 @@ class ProvisionTests(unittest.TestCase):
             opener.assert_not_called()
             self.assertFalse(list(Path(directory).iterdir()))
 
-    def test_dns_tunnel_wins_over_different_name_without_writes(self):
+    def test_existing_dedicated_dns_tunnel_reused_without_writes(self):
         self.data = [
             [ZONE],
             [RECORD],
@@ -433,6 +433,138 @@ class ProvisionTests(unittest.TestCase):
                 ("POST", f"/zones/{ZONE_ID}/dns_records", RECORD),
             ],
         )
+
+    def test_legacy_config_provisions_only_ai_and_reuses_its_own_cache(self):
+        self.secret = USER_API
+        self.data = [
+            {"status": "active"},
+            [ZONE],
+            [],
+            [],
+            {
+                "id": ID,
+                "name": "qwen-syntra",
+                "account_tag": ACCOUNT,
+                "remote_config": True,
+                "token": TOKEN,
+            },
+            {"config": RULES},
+            RECORD,
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runtime = root / ".runtime"
+            runtime.mkdir()
+            old_cache = runtime / "api.syntra.fun-8000.token"
+            old_cache.write_text("untouched-old-connector")
+            env = root / ".env"
+            old = f"API_KEY={TEST_KEY}\nTUNNEL_MODE=named\nTUNNEL_HOSTNAME=api.syntra.fun\nTUNNEL_NAME=qwen-syntra\nTUNNEL_TOKEN=\nCONTEXT_SIZE=65536\n"
+            env.write_text(old)
+            with (
+                patch("server.RUNTIME", runtime),
+                patch("server.ask_secret", return_value=USER_API) as prompt,
+                patch(
+                    "server.urllib.request.build_opener", return_value=self.client._http
+                ),
+                redirect_stderr(io.StringIO()) as log,
+            ):
+                config = server.prepare_tunnel(Config.load(root))
+                self.assertEqual(config, server.prepare_tunnel(Config.load(root)))
+            prompt.assert_called_once()
+            self.assertEqual(config.key, TEST_KEY)
+            self.assertEqual(config.public_url, "https://ai.syntra.fun")
+            self.assertEqual(config.context, 65536)
+            self.assertEqual(env.read_text(), old.replace("api.syntra.fun", HOST))
+            self.assertEqual(old_cache.read_text(), "untouched-old-connector")
+            self.assertEqual((runtime / "ai.syntra.fun-8000.token").read_text(), TOKEN)
+            self.assertNotIn(TEST_KEY, log.getvalue())
+            self.assertEqual(log.getvalue().count("diperbarui"), 1)
+        self.assertEqual(
+            self.requests[2][1], f"/zones/{ZONE_ID}/dns_records?name=ai.syntra.fun"
+        )
+        self.assertEqual(
+            self.requests[3][1],
+            f"/accounts/{ACCOUNT}/cfd_tunnel?name=qwen-syntra&is_deleted=false",
+        )
+        self.assertEqual(
+            self.requests[-1], ("POST", f"/zones/{ZONE_ID}/dns_records", RECORD)
+        )
+        self.assertNotIn("api.syntra.fun", str(self.requests))
+        self.assertFalse(any(r[0] in ("PATCH", "DELETE") for r in self.requests))
+
+    def test_dedicated_tunnel_check_does_not_touch_a_shared_tunnel(self):
+        for old in (
+            replace(NAMED, hostname="api.syntra.fun"),
+            replace(NAMED, tunnel_name="syntra"),
+        ):
+            with self.assertRaisesRegex(SetupError, "Tunnel lama"):
+                server.prepare_tunnel(old)
+            with self.assertRaisesRegex(SetupError, "Tunnel lama"):
+                self.client.provision(old)
+        self.assertEqual(self.requests, [])
+        self.data = [[ZONE], [RECORD], {**TUNNEL, "name": "syntra"}]
+        with self.assertRaisesRegex(SetupError, "tidak cocok"):
+            self.client.provision(NAMED)
+        self.assertEqual(len(self.requests), 3)
+        self.assertTrue(all(req[0] == "GET" for req in self.requests))
+
+    def test_explicit_old_connector_cannot_move_with_hostname_override(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            original = f"API_KEY={TEST_KEY}\nTUNNEL_HOSTNAME=api.syntra.fun\nTUNNEL_TOKEN={TOKEN}\n"
+            path = root / ".env"
+            path.write_text(original)
+            with self.assertRaisesRegex(SetupError, "Tunnel lama"):
+                server.prepare_tunnel(Config.load(root))
+            with (
+                patch.dict(os.environ, {"TUNNEL_HOSTNAME": HOST}),
+                self.assertRaisesRegex(SetupError, "TUNNEL_TOKEN"),
+            ):
+                Config.load(root)
+            self.assertEqual(path.read_text(), original)
+
+    def test_upgrades_quoted_old_hostname_but_leaves_other_domains_untouched(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env = root / ".env"
+            env.write_text(
+                f'API_KEY={TEST_KEY}\nTUNNEL_HOSTNAME = "API.syntra.fun"\nTUNNEL_NAME=syntra\n'
+            )
+            config = Config.load(root)
+            self.assertEqual(
+                (config.hostname, config.tunnel_name), (HOST, "qwen-syntra")
+            )
+            self.assertEqual(config, Config.load(root))
+            custom = f"API_KEY={TEST_KEY}\nTUNNEL_HOSTNAME=chat.example.org\nTUNNEL_NAME=my-tunnel\n"
+            env.write_text(custom)
+            self.assertEqual(Config.load(root).hostname, "chat.example.org")
+            self.assertEqual(env.read_text(), custom)
+
+    def test_configuration_source_can_confirm_cloudflare_for_down_tunnel(self):
+        metadata = {"id": ID, "name": "qwen-syntra", "status": "down"}
+        self.data = [
+            [ZONE],
+            [RECORD],
+            metadata,
+            {
+                "config": RULES,
+                "source": "cloudflare",
+                "tunnel_id": ID,
+                "account_id": ACCOUNT,
+            },
+            TOKEN,
+        ]
+        self.assertEqual(self.client.provision(NAMED), TOKEN)
+        self.assertTrue(all(req[0] == "GET" for req in self.requests))
+        for details in (
+            {},
+            {"source": "local"},
+            {"source": "cloudflare", "account_id": ZONE_ID},
+        ):
+            self.data = [[ZONE], [RECORD], metadata, {"config": RULES, **details}]
+            with self.assertRaises(SetupError):
+                self.client.provision(NAMED)
+            self.assertTrue(self.requests[-1][1].endswith("/configurations"))
 
     def test_empty_tunnel_retains_options_and_custom_port(self):
         extra = {"warp-routing": {"enabled": False}}
@@ -680,7 +812,7 @@ class ProvisionTests(unittest.TestCase):
             patch("server.Cloudflare", return_value=self.client),
         ):
             config = Config(key=TEST_KEY)
-            path = Path(directory) / "api.syntra.fun-8000.token"
+            path = Path(directory) / "ai.syntra.fun-8000.token"
             path.write_text("old")
             duplicate = server.urllib.error.HTTPError(
                 "https://invalid", 409, "conflict", {}, None
@@ -712,7 +844,7 @@ class ProvisionTests(unittest.TestCase):
             (root / ".env").write_text(f"API_KEY={TEST_KEY}\nPORT=8010\n")
             cfg = Config.load(root)
             self.assertEqual(cfg.local_url, "http://127.0.0.1:8010")
-            self.assertEqual(cfg.public_url, "https://api.syntra.fun")
+            self.assertEqual(cfg.public_url, "https://ai.syntra.fun")
             self.assertEqual(cfg.tunnel_mode, "named")
             with patch.dict(
                 os.environ, {"TUNNEL_MODE": "quick", "TUNNEL_TOKEN": TOKEN}
@@ -721,11 +853,11 @@ class ProvisionTests(unittest.TestCase):
             for val in [
                 "http://bad.com",
                 "bad.com",
-                "api.syntra.fun:8081",
-                "api.syntra.fun/a",
+                "ai.syntra.fun:8081",
+                "ai.syntra.fun/a",
                 "x.trycloudflare.com",
                 "a.cfargotunnel.com",
-                "user@api.syntra.fun",
+                "user@ai.syntra.fun",
                 "api.127.0.0.1",
                 "../bad",
             ]:
@@ -935,7 +1067,7 @@ class PublicAPITests(unittest.IsolatedAsyncioTestCase):
         check = tunnel.public_health
 
         async def probe(url, *, expected):
-            self.assertEqual(url, "https://api.syntra.fun")
+            self.assertEqual(url, "https://ai.syntra.fun")
             self.assertRegex(expected, "^[a-f0-9]{32}$")
             self.assertNotIn(TEST_KEY, output.getvalue())
             self.assertTrue(await check(config.local_url, expected=expected))
@@ -963,7 +1095,7 @@ class PublicAPITests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(running.wait(), timeout=4)
                 self.assertIn("Tunnel terverifikasi", output.getvalue())
                 self.assertIn(
-                    "BASE_URL=https://api.syntra.fun\nAPI_KEY="
+                    "BASE_URL=https://ai.syntra.fun\nAPI_KEY="
                     + TEST_KEY
                     + "\nSTREAM=auto",
                     output.getvalue(),

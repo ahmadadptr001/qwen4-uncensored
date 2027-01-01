@@ -17,7 +17,15 @@ from urllib.parse import urlencode
 if __name__ == "__main__" and sys.version_info < (3, 10):
     sys.exit("Diperlukan Python 3.10 atau lebih baru.")
 
-from config import ROOT, Config, SetupError
+from config import (
+    DEFAULT_HOSTNAME,
+    DEFAULT_TUNNEL,
+    LEGACY_HOSTNAME,
+    LEGACY_TUNNEL,
+    ROOT,
+    Config,
+    SetupError,
+)
 
 RUNTIME = ROOT / ".runtime"
 CLOUDFLARE = "https://api.cloudflare.com/client/v4"
@@ -235,6 +243,7 @@ class Cloudflare:
         return items[0] if items else None
 
     def provision(self, config: Config):
+        check_destination(config)
         host = config.hostname
         zone_name = host.split(".", 1)[1]
         # This endpoint is specific to user tokens. Account/legacy tokens
@@ -295,19 +304,26 @@ class Cloudflare:
             )
         else:
             tunnel = existing
-            if (
-                tunnel.get("deleted_at")
-                or tunnel.get("config_src") == "local"
-                or (
-                    tunnel.get("config_src") != "cloudflare"
-                    and tunnel.get("remote_config") is not True
-                )
-            ):
-                raise SetupError(
-                    "Diperlukan tunnel aktif atau siap pakai yang dikelola di dashboard Cloudflare."
-                )
-            print(f"Menggunakan Named Tunnel yang sudah ada untuk {host}.", flush=True)
         tunnel_id = checked_id(tunnel, "id", UUID)
+        if tunnel.get("account_tag", account) != account:
+            raise SetupError("Tunnel dan zona berada di akun Cloudflare yang berbeda.")
+        if host == DEFAULT_HOSTNAME and tunnel.get("name") != config.tunnel_name:
+            raise SetupError(
+                f"Tunnel untuk {host} tidak cocok dengan {config.tunnel_name}. "
+                "Periksa DNS dan nama tunnel khusus Qwen. Tidak ada rute lama yang diganti."
+            )
+        if tunnel.get("deleted_at"):
+            raise SetupError(
+                f"Tunnel untuk {host} sudah dihapus. Periksa target CNAME di DNS → Records."
+            )
+        source = tunnel.get("config_src")
+        if source == "local" or (
+            source is None and tunnel.get("remote_config") is False
+        ):
+            raise SetupError(
+                f"Tunnel untuk {host} dikelola lewat berkas lokal. Gunakan tunnel khusus Qwen "
+                "yang dikelola Cloudflare. Konfigurasi tunnel lama dibiarkan utuh."
+            )
         endpoint = f"{tunnels}/{tunnel_id}"
         settings = {}
         if existing is not None:
@@ -318,12 +334,27 @@ class Cloudflare:
                 raise SetupError(
                     "Konfigurasi tunnel belum tersedia. Periksa di Networking → Tunnels."
                 )
-            if current.get("tunnel_id", tunnel_id) != tunnel_id:
+            if (
+                current.get("tunnel_id", tunnel_id) != tunnel_id
+                or current.get("account_id", account) != account
+            ):
                 raise SetupError(
-                    "Konfigurasi tunnel tidak sesuai dengan ID yang diminta."
+                    "Konfigurasi tunnel tidak cocok dengan ID tunnel atau akun."
+                )
+            # The detail endpoint can omit config_src. remote_config is deprecated.
+            # The configuration endpoint also declares which side owns the routes.
+            owner = current.get("source") or source
+            if owner != "cloudflare" and not (
+                owner is None and tunnel.get("remote_config") is True
+            ):
+                raise SetupError(
+                    "Tidak bisa memastikan bahwa rute tunnel dikelola oleh Cloudflare. "
+                    "Periksa pengelolaannya di Networking → Tunnels."
                 )
             settings = current["config"]
         update = route_config(settings, config)
+        if existing is not None:
+            print(f"Menggunakan Named Tunnel yang sudah ada untuk {host}.", flush=True)
         token = tunnel.get("token") or self.request("GET", endpoint + "/token")
         check_token(token, account=account, tunnel_id=tunnel_id)
         if update is not None:
@@ -345,6 +376,18 @@ class Cloudflare:
             flush=True,
         )
         return token
+
+
+def check_destination(config: Config):
+    """Never reattach the previous shared application tunnel after an upgrade."""
+    if config.hostname == LEGACY_HOSTNAME or (
+        config.hostname == DEFAULT_HOSTNAME
+        and config.tunnel_name.lower() == LEGACY_TUNNEL
+    ):
+        raise SetupError(
+            f"Tunnel lama dipakai aplikasi lain. Gunakan TUNNEL_HOSTNAME={DEFAULT_HOSTNAME}, "
+            f"TUNNEL_NAME={DEFAULT_TUNNEL}, dan kosongkan TUNNEL_TOKEN lama di .env atau lingkungan."
+        )
 
 
 def checked_id(item, field, pattern):
@@ -469,6 +512,7 @@ def prepare_tunnel(config: Config, *, renew=False):
         if renew:
             raise SetupError("Gunakan TUNNEL_MODE=named untuk menyiapkan domain tetap.")
         return config
+    check_destination(config)
     print(f"Named Tunnel · {config.public_url} → {config.local_url}", flush=True)
     path = RUNTIME / f"{config.hostname}-{config.port}.token"
     if config.tunnel_token:

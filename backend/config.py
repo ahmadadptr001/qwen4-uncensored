@@ -17,7 +17,9 @@ MIB = 1024 * 1024
 # https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/config.json
 NATIVE_CONTEXT = 1_048_576
 CONTEXT_MARKER = "# Qwen4 | konteks bawaan 1048576 token"
-DEFAULT_HOSTNAME = "api.syntra.fun"
+DEFAULT_HOSTNAME = "ai.syntra.fun"
+LEGACY_HOSTNAME = "api.syntra.fun"
+LEGACY_TUNNEL = "syntra"
 DEFAULT_TUNNEL = "qwen-syntra"
 
 
@@ -41,6 +43,35 @@ def init_env(root: Path = ROOT) -> Path:
     source = env if exists else root / ".env.example"
     original = content = source.read_text(encoding="utf-8-sig")
     settings = read_env(source)
+    # Upgrade the former Qwen hostname, never a hand-configured connector.
+    # The new hostname also selects a separate token cache in server.py.
+    if (
+        exists
+        and settings.get("TUNNEL_HOSTNAME", "").lower() == LEGACY_HOSTNAME
+        and settings.get("TUNNEL_NAME", DEFAULT_TUNNEL)
+        in (DEFAULT_TUNNEL, LEGACY_TUNNEL)
+        and not settings.get("TUNNEL_TOKEN")
+        and not os.environ.get("TUNNEL_TOKEN")
+        and os.environ.get("TUNNEL_HOSTNAME", DEFAULT_HOSTNAME).lower()
+        == DEFAULT_HOSTNAME
+    ):
+        content = re.sub(
+            r"^[ \t]*TUNNEL_HOSTNAME[ \t]*=.*$",
+            f"TUNNEL_HOSTNAME={DEFAULT_HOSTNAME}",
+            content,
+            flags=re.MULTILINE,
+        )
+        if settings.get("TUNNEL_NAME") == LEGACY_TUNNEL:
+            content = re.sub(
+                r"^[ \t]*TUNNEL_NAME[ \t]*=.*$",
+                f"TUNNEL_NAME={DEFAULT_TUNNEL}",
+                content,
+                flags=re.MULTILINE,
+            )
+        print(
+            f"Alamat Qwen di backend/.env diperbarui ke {DEFAULT_HOSTNAME}. DNS lama tetap utuh.",
+            file=sys.stderr,
+        )
     # Upgrade only the former 8192 default in an old project template, once.
     # Preserve custom files, operator overrides and subsequent edits to 8192.
     if (
@@ -181,6 +212,16 @@ class Config:
         if mode not in ("named", "quick"):
             raise SetupError("TUNNEL_MODE harus named atau quick.")
         if mode == "named":
+            if (
+                host == DEFAULT_HOSTNAME
+                and env.get("TUNNEL_TOKEN")
+                and env.get("TUNNEL_HOSTNAME", "").lower() == LEGACY_HOSTNAME
+                and "TUNNEL_TOKEN" not in os.environ
+            ):
+                raise SetupError(
+                    "TUNNEL_TOKEN di backend/.env masih terikat ke alamat lama. "
+                    "Kosongkan nilai itu lalu jalankan python server.py."
+                )
             labels = host.split(".")
             if (
                 len(host) > 253
@@ -193,7 +234,7 @@ class Config:
                 or host.endswith((".trycloudflare.com", ".cfargotunnel.com"))
             ):
                 raise SetupError(
-                    "TUNNEL_HOSTNAME harus berupa subdomain, misalnya api.syntra.fun, tanpa https, port, atau path."
+                    "TUNNEL_HOSTNAME harus berupa subdomain, misalnya ai.syntra.fun, tanpa https, port, atau path."
                 )
             if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}", name):
                 raise SetupError(
