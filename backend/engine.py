@@ -1,0 +1,271 @@
+"""Prepare a CUDA llama-server, verify real inference, then expose only the API."""
+
+import asyncio
+import os
+import re
+import secrets
+import shutil
+import signal
+import socket
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+import aiohttp
+from aiohttp import web
+from api import create_app
+from config import GPU, MODEL, ROOT, Config, SetupError
+from weights import Selection
+
+RELEASE = "v1.3.0"
+COMMIT = "f1abd29bce8675f9c57a8d970e8a520b37f87b2a"
+RUNTIME = ROOT / ".runtime"
+
+
+def environment(gpu):
+    clean = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("HF_", "LLAMA_ARG_"))
+        and k not in ("API_KEY", "TUNNEL_TOKEN")
+    }
+    clean["CUDA_VISIBLE_DEVICES"] = gpu.uuid
+    return clean
+
+
+def build_engine(config: Config, gpu: GPU, allow_build=True):
+    source = RUNTIME / f"llama.cpp-{RELEASE}"
+    binary = source / "build/bin/llama-server"
+    env = environment(gpu)
+    if config.llama:
+        path = shutil.which(config.llama)
+        if not path:
+            raise SetupError("LLAMA_SERVER tidak menunjuk ke executable yang valid.")
+        binary = Path(path).resolve()
+    elif not binary.exists():
+        if not allow_build:
+            raise SetupError("llama-server belum tersedia. Jalankan build dahulu.")
+        missing = [
+            name
+            for name in ("git", "cmake", "nvcc", "c++", "make")
+            if not shutil.which(name)
+        ]
+        if missing:
+            raise SetupError(
+                "Lengkapi image CUDA ModelScope dengan "
+                + ", ".join(missing)
+                + " atau atur LLAMA_SERVER."
+            )
+        if not source.exists():
+            subprocess.run(
+                [
+                    "git",
+                    "clone",
+                    "--branch",
+                    RELEASE,
+                    "--single-branch",
+                    "--depth",
+                    "1",
+                    "https://github.com/ggml-org/llama.cpp.git",
+                    str(source),
+                ],
+                env=env,
+                check=True,
+            )
+        actual = subprocess.check_output(
+            ["git", "-C", str(source), "rev-parse", "HEAD"], text=True, env=env
+        ).strip()
+        if actual != COMMIT:
+            raise SetupError("Commit llama.cpp tidak sesuai versi yang dipatok.")
+        subprocess.run(
+            [
+                "cmake",
+                "-S",
+                str(source),
+                "-B",
+                str(source / "build"),
+                "-DCMAKE_BUILD_TYPE=Release",
+                "-DGGML_CUDA=ON",
+                "-DCMAKE_CUDA_ARCHITECTURES=86",
+                "-DGGML_NATIVE=OFF",
+                "-DLLAMA_BUILD_SERVER=ON",
+                "-DLLAMA_BUILD_TESTS=OFF",
+                "-DLLAMA_BUILD_EXAMPLES=OFF",
+                "-DLLAMA_BUILD_APP=OFF",
+                "-DLLAMA_BUILD_UI=OFF",
+                "-DLLAMA_USE_PREBUILT_UI=OFF",
+                "-DLLAMA_OPENSSL=OFF",
+            ],
+            env=env,
+            check=True,
+        )
+        subprocess.run(
+            [
+                "cmake",
+                "--build",
+                str(source / "build"),
+                "--config",
+                "Release",
+                "--target",
+                "llama-server",
+                "--parallel",
+                str(config.jobs),
+            ],
+            env=env,
+            check=True,
+        )
+    devices = subprocess.run(
+        [str(binary), "--list-devices"],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=60,
+    )
+    if devices.returncode or not re.search(
+        r"\bCUDA\d+:", devices.stdout + devices.stderr
+    ):
+        raise SetupError(
+            "llama-server tidak mendeteksi CUDA. Periksa build dan driver NVIDIA."
+        )
+    print("llama-server mengenali perangkat CUDA.")
+    return binary
+
+
+def command(config: Config, group: Selection, binary: Path, key_file: Path):
+    return [
+        str(binary),
+        "--model",
+        str(group.directory(config) / group.first),
+        "--alias",
+        MODEL,
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(config.engine_port),
+        "--api-key-file",
+        str(key_file),
+        "--no-webui",
+        "--jinja",
+        "--parallel",
+        "1",
+        "--ctx-size",
+        str(config.context),
+        "--flash-attn",
+        "auto",
+        "--fit",
+        "on",
+        "--fit-target",
+        "1536",
+        "--batch-size",
+        "512",
+        "--ubatch-size",
+        "256",
+    ]
+
+
+async def warmup(config, key, proc):
+    url = f"http://127.0.0.1:{config.engine_port}"
+    deadline = time.monotonic() + 600
+    async with aiohttp.ClientSession(
+        headers={"Authorization": f"Bearer {key}"}, trust_env=False
+    ) as client:
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                raise SetupError(
+                    "llama-server berhenti. Periksa arsitektur GGUF, VRAM, dan log CUDA."
+                )
+            try:
+                async with client.get(
+                    url + "/health",
+                    timeout=aiohttp.ClientTimeout(total=4),
+                    allow_redirects=False,
+                ) as reply:
+                    if reply.status == 200:
+                        break
+            except (aiohttp.ClientError, asyncio.TimeoutError):
+                pass
+            await asyncio.sleep(1)
+        else:
+            raise SetupError("Model belum siap setelah 10 menit.")
+        request = {
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "Balas OK"}],
+            "max_tokens": 2,
+            "stream": False,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        try:
+            async with client.post(
+                url + "/v1/chat/completions",
+                json=request,
+                timeout=aiohttp.ClientTimeout(total=90),
+                allow_redirects=False,
+            ) as reply:
+                result = await reply.json(content_type=None)
+                if (
+                    reply.status != 200
+                    or not result.get("choices")
+                    or result.get("usage", {}).get("completion_tokens", 0) < 1
+                ):
+                    raise SetupError("Uji inferensi pertama tidak menghasilkan token.")
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+            raise SetupError(
+                "Uji inferensi gagal. Periksa kompatibilitas template chat dan llama.cpp."
+            ) from exc
+
+
+async def supervise(config, group, key, proc):
+    loop = asyncio.get_running_loop()
+    task = asyncio.current_task()
+    if task is not None and os.name == "posix":
+        loop.add_signal_handler(signal.SIGTERM, task.cancel)
+        loop.add_signal_handler(signal.SIGINT, task.cancel)
+    await warmup(config, key, proc)
+    app = create_app(config, group, key, verify_template=True)
+    runner = web.AppRunner(
+        app, access_log=None, handler_cancellation=True, shutdown_timeout=5
+    )
+    await runner.setup()
+    try:
+        site = web.TCPSite(runner, "127.0.0.1", config.port)
+        await site.start()
+        print(f"API siap di http://127.0.0.1:{config.port} · {MODEL} · {group.quant}")
+        print("Gunakan terminal kedua untuk perintah key dan tunnel.")
+        while proc.poll() is None:
+            await asyncio.sleep(1)
+        raise SetupError("Proses llama-server berhenti.")
+    finally:
+        await runner.cleanup()
+
+
+def run(config, group, gpu, binary):
+    for port in (config.port, config.engine_port):
+        with socket.socket() as sock:
+            try:
+                sock.bind(("127.0.0.1", port))
+            except OSError as exc:
+                raise SetupError(
+                    f"Port {port} sudah dipakai. Sesuaikan backend/.env."
+                ) from exc
+    key = secrets.token_urlsafe(40)
+    with tempfile.TemporaryDirectory(dir=RUNTIME) as temp:
+        key_file = Path(temp) / "engine.key"
+        key_file.write_text(key + "\n", encoding="ascii")
+        key_file.chmod(0o600)
+        proc = subprocess.Popen(
+            command(config, group, binary, key_file), env=environment(gpu)
+        )
+        try:
+            asyncio.run(supervise(config, group, key, proc))
+        except asyncio.CancelledError:
+            pass
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()

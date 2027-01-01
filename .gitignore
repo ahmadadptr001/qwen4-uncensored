@@ -1,0 +1,27 @@
+# GitHub hanya untuk kode API dan dokumentasi backend.
+/*
+!/.gitignore
+!/README.md
+!/backend/
+/backend/*
+!/backend/.gitattributes
+!/backend/requirements.txt
+!/backend/modelscope.sh
+!/backend/*.py
+!/backend/tests/
+/backend/tests/*
+!/backend/tests/*.py
+
+# Kunci, kredensial dan hasil unduhan tidak boleh masuk Git.
+**/.env
+**/.env.*
+!/backend/.env.example
+!/backend/.env.examples
+**/*.gguf
+**/*.partial
+**/*.pem
+**/*.key
+**/*.log
+**/__pycache__/
+**/.runtime/
+**/.venv/

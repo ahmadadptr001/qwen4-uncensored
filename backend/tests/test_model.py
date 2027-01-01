@@ -1,0 +1,285 @@
+"""Offline fixtures only. No model, GPU, CLI, or real Hub is accessed."""
+
+import hashlib
+import json
+import os
+import sys
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from config import (
+    GPU,
+    MIB,
+    REPO,
+    ROOT,
+    Config,
+    SetupError,
+    gpu_info,
+    read_env,
+    require_server,
+)
+from engine import command, environment
+from weights import (
+    Part,
+    Selection,
+    budget_bytes,
+    catalog,
+    choose,
+    disk_check,
+    download,
+    inspect_hub,
+    offline,
+    verify,
+)
+
+REVISION = "d" * 40
+PAYLOAD = b"GGUFstub"
+DIGEST = hashlib.sha256(PAYLOAD).hexdigest()
+PART = Part("qwen-Q4_K_M.gguf", len(PAYLOAD), DIGEST)
+GPU_FIXTURE = GPU("NVIDIA A10", 23028, 22500, 528, 3, 44, "GPU-example")
+CONFIG = Config(key="a" * 40)
+GROUP = Selection(REVISION, "Q4_K_M", (PART,))
+
+
+class ConfigTests(unittest.TestCase):
+    def setUp(self):
+        env = patch.dict(os.environ, {}, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        (self.folder / ".env.example").write_text(
+            "API_KEY=\nPORT=8000\n", encoding="utf-8"
+        )
+
+    def test_generates_random_key_once(self):
+        first = Config.load(self.folder)
+        second = Config.load(self.folder)
+        self.assertEqual(first.key, second.key)
+        self.assertGreater(len(first.key), 31)
+        self.assertNotIn(first.key, repr(first))
+
+    def test_public_env_examples_and_key_initialization(self):
+        sample = ROOT / ".env.examples"
+        values = read_env(sample)
+        self.assertEqual(values, read_env(ROOT / ".env.example"))
+        self.assertEqual(values["API_KEY"], "")
+        self.assertEqual(values["HF_TOKEN"], "")
+        env = self.folder / ".env"
+        env.write_bytes(sample.read_bytes())
+        config = Config.load(self.folder)
+        self.assertGreater(len(config.key), 31)
+        self.assertEqual(config.key, Config.load(self.folder).key)
+        self.assertEqual(config.context, 8192)
+        self.assertEqual(config.model_dir, self.folder / ".runtime" / "models")
+
+    def test_rejects_invalid_config(self):
+        for changes in [
+            {"PORT": "8081"},
+            {"CONTEXT_SIZE": "16385"},
+            {"CONTEXT_SIZE": "2305"},
+            {"API_KEY": "short"},
+            {"HF_ENDPOINT": "http://untrusted.invalid"},
+            {"HF_ENDPOINT": "https://alternate.invalid", "HF_TOKEN": "dummy"},
+            {"BUILD_JOBS": "-2"},
+            {"GPU_INDEX": "x"},
+        ]:
+            with (
+                self.subTest(fields=changes),
+                patch.dict(os.environ, changes),
+                self.assertRaises(SetupError),
+            ):
+                Config.load(self.folder)
+
+    def test_non_linux_guard_precedes_gpu_and_hub(self):
+        with (
+            patch("config.sys.platform", "win32"),
+            patch("config.gpu_info") as read,
+            self.assertRaises(SetupError),
+        ):
+            inspect_hub(CONFIG)
+        read.assert_not_called()
+
+    def test_wrong_gpu_rejected(self):
+        with (
+            patch("config.sys.platform", "linux"),
+            patch(
+                "config.gpu_info", return_value=replace(GPU_FIXTURE, name="NVIDIA A100")
+            ),
+            self.assertRaises(SetupError),
+        ):
+            require_server(0)
+
+    def test_metrics_unavailable_values(self):
+        row = "NVIDIA A10, 23028, 21000, 2028, [N/A], 48, GPU-test"
+        with patch("config.subprocess.run", return_value=SimpleNamespace(stdout=row)):
+            info = gpu_info(0)
+        self.assertIsNone(info.utilization)
+        self.assertEqual(info.temperature, 48)
+
+    def test_llama_is_loopback_scoped_and_receives_no_external_secrets(self):
+        with patch.dict(
+            os.environ,
+            {"HF_TOKEN": "secret", "API_KEY": "secret", "LLAMA_ARG_HOST": "bad"},
+        ):
+            proc = environment(GPU_FIXTURE)
+        self.assertEqual(proc, {"CUDA_VISIBLE_DEVICES": "GPU-example"})
+        args = command(CONFIG, GROUP, Path("llama-server"), Path("test.key"))
+        self.assertEqual(args[args.index("--host") + 1], "127.0.0.1")
+        self.assertEqual(args[args.index("--parallel") + 1], "1")
+        self.assertIn("--api-key-file", args)
+        self.assertNotIn(CONFIG.key, args)
+
+
+class SelectionTests(unittest.TestCase):
+    def test_ignores_projectors_incomplete_splits_and_paths(self):
+        invalid = [
+            "../other.gguf",
+            "a/../../x.gguf",
+            "/tmp/test.gguf",
+            "a\\x.gguf",
+            "mmproj-F16.gguf",
+            "vocab.gguf",
+            "catalog.md",
+            "x-Q5_K_S-00001-of-00002.gguf",
+            "x-Q4-1-of-3.gguf",
+        ]
+        options = catalog(
+            REVISION,
+            [replace(PART, name=x) for x in invalid] + [replace(PART, sha256=""), PART],
+        )
+        self.assertEqual(options, [GROUP])
+
+    def test_split_sorting_and_exact_quant(self):
+        parts = [
+            replace(PART, name=f"files/Qwen-Q4_K_M-0000{n}-of-00002.gguf")
+            for n in (2, 1)
+        ]
+        groups = catalog(REVISION, parts)
+        self.assertEqual(groups[0].quant, "Q4_K_M")
+        self.assertEqual(groups[0].size, 2 * PART.size)
+        self.assertIn("00001", groups[0].first)
+        self.assertEqual(
+            choose(groups, replace(CONFIG, filename=groups[0].first), GPU_FIXTURE),
+            groups[0],
+        )
+        with self.assertRaises(SetupError):
+            choose(groups, replace(CONFIG, quant="Q4"), GPU_FIXTURE)
+
+    def test_auto_respects_vram_and_does_not_choose_unrecognized_names(self):
+        small = replace(PART, name="qwen-Q3_K_M.gguf", size=16000 * MIB)
+        medium = replace(PART, size=19000 * MIB)
+        large = replace(PART, name="qwen-Q8_0.gguf", size=35000 * MIB)
+        unknown = replace(PART, name="qwen-test.gguf", size=10000 * MIB)
+        groups = catalog(REVISION, [small, medium, large, unknown])
+        self.assertEqual(choose(groups, CONFIG, GPU_FIXTURE).quant, "Q4_K_M")
+        self.assertEqual(
+            choose(groups, replace(CONFIG, context=16384), GPU_FIXTURE).quant, "Q3_K_M"
+        )
+        self.assertEqual(
+            choose(groups, CONFIG, replace(GPU_FIXTURE, free=19600)).quant, "Q3_K_M"
+        )
+        with self.assertRaises(SetupError):
+            choose(groups, CONFIG, replace(GPU_FIXTURE, free=12000))
+        with self.assertRaises(SetupError):
+            choose([], CONFIG, GPU_FIXTURE)
+        self.assertEqual(budget_bytes(replace(GPU_FIXTURE, free=512), 8192), 0)
+
+    def test_invalid_revision_rejected(self):
+        with self.assertRaises(SetupError):
+            catalog("../../bad", [PART])
+
+    def test_insufficient_disk(self):
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch("weights.shutil.disk_usage", return_value=SimpleNamespace(free=20)),
+            self.assertRaises(SetupError),
+        ):
+            disk_check(GROUP, replace(CONFIG, model_dir=Path(temp)))
+
+    def test_signature_size_and_hash_must_all_match(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "mock.bin"
+            for bad in [b"GG", b"HTMLstub", b"GGUFxxxx"]:
+                path.write_bytes(bad)
+                with self.assertRaises(SetupError):
+                    verify(path, PART)
+            path.write_bytes(PAYLOAD)
+            verify(path, PART)
+
+
+class MockHubTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.conf = replace(CONFIG, model_dir=Path(temp.name))
+        self.hub = Mock()
+        self.hub.HfApi.return_value.model_info.return_value = SimpleNamespace(
+            sha=REVISION,
+            siblings=[
+                SimpleNamespace(
+                    rfilename=PART.name, size=PART.size, lfs={"sha256": DIGEST}
+                )
+            ],
+        )
+        self.hub.get_hf_file_metadata.return_value = SimpleNamespace(size=PART.size)
+        for stub in (
+            patch.dict(sys.modules, {"huggingface_hub": self.hub}),
+            patch("weights.require_server", return_value=GPU_FIXTURE),
+            patch(
+                "weights.shutil.disk_usage", return_value=SimpleNamespace(free=1024**4)
+            ),
+        ):
+            stub.start()
+            self.addCleanup(stub.stop)
+
+    def test_check_only_uses_metadata(self):
+        self.assertEqual(inspect_hub(self.conf), GROUP)
+        self.hub.HfApi.return_value.model_info.assert_called_once_with(
+            REPO, files_metadata=True, timeout=35
+        )
+        self.hub.get_hf_file_metadata.assert_called_once()
+        self.hub.hf_hub_download.assert_not_called()
+
+    def test_revision_pinned_reuse_and_offline(self):
+        def fake_file(**options):
+            (options["local_dir"] / options["filename"]).write_bytes(PAYLOAD)
+
+        self.hub.hf_hub_download.side_effect = fake_file
+        download(self.conf, GROUP)
+        download(self.conf, GROUP)
+        self.hub.hf_hub_download.assert_called_once()
+        self.assertEqual(
+            self.hub.hf_hub_download.call_args.kwargs["revision"], REVISION
+        )
+        self.assertEqual(offline(self.conf), GROUP)
+        self.hub.HfApi.assert_not_called()
+        manifest = self.conf.model_dir / "selection.json"
+        changed = json.loads(manifest.read_text())
+        changed["parts"][0]["name"] = "../elsewhere.gguf"
+        manifest.write_text(json.dumps(changed))
+        with self.assertRaises(SetupError):
+            offline(self.conf)
+
+    def test_no_manifest_if_gguf_validation_fails(self):
+        self.hub.hf_hub_download.side_effect = lambda **kw: (
+            kw["local_dir"] / kw["filename"]
+        ).write_bytes(b"GGUFxxxx")
+        with self.assertRaises(SetupError):
+            download(self.conf, GROUP)
+        self.assertFalse((self.conf.model_dir / "selection.json").exists())
+
+    def test_unavailable_repo_no_fallback_and_no_token_leak(self):
+        for code in [401, 403, 404, 500]:
+            exc = RuntimeError("sensitive-token")
+            exc.response = SimpleNamespace(status_code=code)
+            self.hub.HfApi.return_value.model_info.side_effect = exc
+            with self.assertRaises(SetupError) as caught:
+                inspect_hub(self.conf)
+            self.assertNotIn("sensitive-token", str(caught.exception))
+        self.hub.hf_hub_download.assert_not_called()

@@ -1,0 +1,193 @@
+"""Configuration shared by the ModelScope launcher and the API process."""
+
+import os
+import re
+import secrets
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import urlsplit
+
+ROOT = Path(__file__).resolve().parent
+REPO = "chatrlabs/Qwen4-35B-A3B-Uncensored-GGUF"
+MODEL = "Qwen4-35B-A3B"
+HUB = "https://huggingface.co"
+MIB = 1024 * 1024
+
+
+class SetupError(Exception):
+    """An operator-facing error which is safe to print."""
+
+
+def init_env(root: Path = ROOT) -> Path:
+    env = root / ".env"
+    exists = env.exists()
+    if not exists or read_env(env).get("API_KEY") == "":
+        content = (env if exists else root / ".env.example").read_text(
+            encoding="utf-8-sig"
+        )
+        content = re.sub(
+            r"^API_KEY[ \t]*=[ \t]*(?:\"\"|'')?[ \t]*$",
+            "API_KEY=" + secrets.token_urlsafe(40),
+            content,
+            flags=re.MULTILINE,
+        )
+        output_path = env.with_name(".env.tmp") if exists else env
+        fd = os.open(output_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            output.write(content)
+        if exists:
+            os.replace(output_path, env)
+    return env
+
+
+def read_env(path: Path):
+    values = {}
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        name, sep, value = line.partition("=")
+        if not sep or not re.fullmatch("[A-Z_]+", name.strip()):
+            raise SetupError("Periksa format KEY=value di backend/.env.")
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        values[name.strip()] = value
+    return values
+
+
+@dataclass(frozen=True, repr=False)
+class Config:
+    key: str
+    port: int = 8000
+    engine_port: int = 8081
+    context: int = 8192
+    reserve: int | None = None
+    gpu_index: int = 0
+    quant: str = "AUTO"
+    filename: str = ""
+    model_dir: Path = ROOT / ".runtime" / "models"
+    token: str = ""
+    hub: str = HUB
+    llama: str = ""
+    jobs: int = 4
+
+    @classmethod
+    def load(cls, root: Path = ROOT):
+        env = read_env(init_env(root))
+
+        def value(name, default=""):
+            return os.environ.get(name, env.get(name, default)).strip()
+
+        def number(name, default, lower, upper):
+            text = value(name, str(default))
+            if not text.isdigit() or not lower <= int(text) <= upper:
+                raise SetupError(f"{name} harus antara {lower} dan {upper}.")
+            return int(text)
+
+        key = value("API_KEY")
+        if not re.fullmatch(r"[A-Za-z0-9._~-]{32,256}", key):
+            raise SetupError(
+                "API_KEY harus 32–256 karakter URL-safe. Isi kunci acak yang kuat."
+            )
+        port = number("PORT", 8000, 1024, 65535)
+        engine_port = number("ENGINE_PORT", 8081, 1024, 65535)
+        if port == engine_port:
+            raise SetupError("PORT dan ENGINE_PORT harus berbeda.")
+        endpoint = value("HF_ENDPOINT", HUB).rstrip("/")
+        parsed = urlsplit(endpoint)
+        if (
+            parsed.scheme != "https"
+            or not parsed.hostname
+            or parsed.username
+            or parsed.password
+            or parsed.query
+            or parsed.fragment
+            or parsed.path
+        ):
+            raise SetupError("HF_ENDPOINT harus berupa origin HTTPS.")
+        token = value("HF_TOKEN")
+        if endpoint != HUB and token:
+            raise SetupError(
+                "HF_TOKEN hanya boleh dikirim ke huggingface.co. Kosongkan untuk mirror publik."
+            )
+        context = number("CONTEXT_SIZE", 8192, 2048, 16384)
+        if context % 256:
+            raise SetupError("CONTEXT_SIZE harus kelipatan 256.")
+        return cls(
+            key=key,
+            port=port,
+            engine_port=engine_port,
+            context=context,
+            reserve=None
+            if value("VRAM_RESERVE_MIB", "auto").lower() == "auto"
+            else number("VRAM_RESERVE_MIB", 3072, 1536, 8192),
+            gpu_index=number("GPU_INDEX", 0, 0, 127),
+            quant=value("GGUF_QUANT", "auto").upper(),
+            filename=value("GGUF_FILE"),
+            model_dir=(
+                root / Path(value("MODEL_DIR", ".runtime/models")).expanduser()
+            ).resolve(),
+            token=token,
+            hub=endpoint,
+            llama=value("LLAMA_SERVER"),
+            jobs=number("BUILD_JOBS", 4, 1, 32),
+        )
+
+
+@dataclass(frozen=True)
+class GPU:
+    name: str
+    total: int
+    free: int
+    used: int
+    utilization: int | None
+    temperature: int | None
+    uuid: str
+
+
+def gpu_info(index: int) -> GPU:
+    try:
+        status = subprocess.run(
+            [
+                "nvidia-smi",
+                "-i",
+                str(index),
+                "--query-gpu=name,memory.total,memory.free,memory.used,utilization.gpu,temperature.gpu,uuid",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            check=True,
+            timeout=4,
+            text=True,
+        )
+        fields = [s.strip() for s in status.stdout.strip().split(",")]
+        name, total, free, used, util, temp, uuid = fields
+        return GPU(
+            name,
+            int(total),
+            int(free),
+            int(used),
+            int(util) if util.isdigit() else None,
+            int(temp) if temp.isdigit() else None,
+            uuid,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        raise SetupError(
+            "GPU tidak terdeteksi. Periksa nvidia-smi dan GPU_INDEX di ModelScope."
+        ) from exc
+
+
+def require_server(index: int) -> GPU:
+    if sys.platform != "linux":
+        raise SetupError(
+            "Khusus terminal Linux ModelScope. Gunakan simulasi frontend di laptop."
+        )
+    gpu = gpu_info(index)
+    if not re.search(r"\bA10G?\b", gpu.name, re.IGNORECASE) or gpu.total < 21000:
+        raise SetupError(
+            "Diperlukan NVIDIA A10 24 GB. Periksa alokasi server dan GPU_INDEX."
+        )
+    return gpu
