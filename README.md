@@ -12,7 +12,7 @@ Buka terminal pribadi di folder `backend` pada server ModelScope. Cukup jalankan
 python server.py
 ```
 
-Skrip membuat `backend/.env` dan kunci acak jika diperlukan. Konfigurasi dan kunci yang sudah ada tetap dipakai. Setelah menyiapkan dependensi di `.runtime/venv`, skrip memeriksa GPU, port, ruang disk, dan ketersediaan berkas di Hub.
+Skrip membuat `backend/.env` dan kunci acak jika diperlukan. Kunci yang sudah ada tetap dipakai. Pada berkas yang masih menggunakan template lama dengan `CONTEXT_SIZE=8192`, nilai bawaan itu diperbarui sekali ke `1048576`. Berkas kustom dan nilai lain dipertahankan. Setelah menyiapkan dependensi di `.runtime/venv`, skrip memeriksa GPU, port, ruang disk, dan ketersediaan berkas di Hub.
 
 Skrip menyiapkan [llama.cpp dengan CUDA](https://github.com/ggml-org/llama.cpp/releases/tag/v1.3.0), mengunduh bobot yang diperlukan, dan memverifikasi ukuran, header GGUF, serta SHA-256. API baru dibuka setelah model menghasilkan token dan uji template serta tokenizer berhasil. Selanjutnya skrip membuka Cloudflare Quick Tunnel dan menguji `/health` melalui URL publik.
 
@@ -32,30 +32,25 @@ Jika tunnel terputus, skrip mencoba menyambungkannya kembali sambil mempertahank
 
 - Gunakan Linux dengan NVIDIA A10 24 GB, Python 3.10+, `venv`, `pip`, dan koneksi internet. Pilih image CUDA *devel* dengan `nvcc`, `git`, `cmake`, `make` dan compiler C++. Jika sudah ada binary CUDA yang kompatibel, isi `LLAMA_SERVER` di `backend/.env`.
 - Sediakan ruang disk sebesar unduhan ditambah minimal 1 GiB, serta ruang untuk kompilasi dan cache. Untuk GGUF 33,53 GiB yang belum tersedia, pemeriksaan unduhan membutuhkan setidaknya 34,53 GiB kosong.
-- **GGUF yang melebihi anggaran VRAM tetap dicoba.** Dalam contoh A10 dengan VRAM bebas 22,18 GiB dan anggaran bobot 19,18 GiB, berkas 33,53 GiB berselisih 14,35 GiB. [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/v1.3.0/tools/server/README.md) menentukan pembagian GPU dan RAM saat pemuatan. Selisih ini hanya perkiraan. RAM aktual juga bergantung pada arsitektur, konteks, cache, dan batas memori kontainer. Penggunaan RAM dapat memperlambat inferensi.
-- Jika terjadi CUDA OOM, coba `CONTEXT_SIZE=4096` dan `VRAM_RESERVE_MIB=4096` di `backend/.env`. Jika proses menerima `SIGKILL`, periksa batas RAM dan log OOM di ModelScope.
+- **GGUF yang melebihi anggaran VRAM tetap dicoba.** Dalam contoh A10 pada konteks 8.192 token dengan VRAM bebas 22,18 GiB dan anggaran bobot 19,18 GiB, berkas 33,53 GiB berselisih 14,35 GiB. [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/v1.3.0/tools/server/README.md) menentukan pembagian GPU dan RAM saat pemuatan. Selisih ini hanya perkiraan. RAM aktual juga bergantung pada arsitektur, konteks, cache, dan batas memori kontainer. Penggunaan RAM dapat memperlambat inferensi.
+- **Target awal 1M membutuhkan banyak memori.** Jika server kehabisan memori, coba `CONTEXT_SIZE=262144 python server.py`, lalu `65536` atau `8192` bila diperlukan. Jika proses menerima `SIGKILL`, periksa batas RAM dan log OOM di ModelScope.
 
 ## Konteks dan panjang jawaban
 
 [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) mendukung konteks bawaan **1.048.576 token**. Angka ini tercantum di [konfigurasi asli](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/config.json) sebagai `max_position_embeddings`. [chatrlabs](https://huggingface.co/chatrlabs/Qwen4-35B-A3B-Uncensored-GGUF) memakai model dasar tersebut dan memberi contoh `-c 16384` untuk chat teks. Kemampuan perangkat menjalankan konteks penuh bergantung pada memori yang tersedia untuk bobot, cache dan inferensi.
 
-- **Konteks** mencakup template, instruksi, riwayat, pesan terbaru, teks berpikir, dan jawaban akhir. Pada A10 setelan awalnya `CONTEXT_SIZE=8192`. Nilai yang diterima 2.048–1.048.576, kelipatan 256.
+- **Konteks** mencakup template, instruksi, riwayat, pesan terbaru, teks berpikir, dan jawaban akhir. Target awal dan batas tertinggi adalah `CONTEXT_SIZE=1048576`. Nilai yang diterima 2.048–1.048.576 token.
 - **Batas keluaran** `max_tokens` berlaku untuk satu generasi. Qwen menyarankan anggaran terpisah hingga 262.144 token untuk berpikir dan 131.072 untuk jawaban akhir pada sistem yang mendukungnya dengan konteks 1M. API ini memakai satu anggaran gabungan.
-- **Batas efektif** dihitung dengan tokenizer setelah template chat diterapkan. Misalnya, 8.192 token konteks dikurangi 2.000 token masukan dan cadangan 16 token menyisakan 6.176. Permintaan `max_tokens=6144` bisa dipenuhi utuh, sedangkan permintaan `8192` dibatasi ke 6.176. Model bisa berhenti lebih awal.
+- **Batas efektif** dihitung dengan tokenizer setelah template chat diterapkan. Misalnya, pada konteks 1.048.576 token, masukan 1.000.000 token serta cadangan 16 token menyisakan 48.560 token untuk keluaran. Model bisa berhenti lebih awal.
 
-Untuk mencoba 16.384 token sekali di terminal ModelScope, hentikan proses sebelumnya dengan Ctrl+C lalu jalankan dari direktori `backend`.
-
-```bash
-CONTEXT_SIZE=16384 python server.py
-```
-
-Setelah model siap, periksa `GET /v1/status`. Tingkatkan bertahap ke 32.768 jika penggunaan memori dan waktu respons masih sesuai kebutuhan. Simpan nilai yang stabil di `backend/.env` agar `python server.py` selalu memakainya. Menjalankan satu permintaan pendek hanya memastikan model dapat dimuat.
+`python server.py` meminta satu slot penuh dengan `--ctx-size 1048576`. Jika memakai `.env` kustom, ubah `CONTEXT_SIZE` di sana atau jalankan `CONTEXT_SIZE=1048576 python server.py` untuk satu sesi. Pada terminal, periksa baris **Konteks API** lalu lihat `GET /v1/status`. Keberhasilan memuat model dan menghasilkan token pendek belum membuktikan kemampuan memproses masukan 1M pada A10.
 
 | Bidang status | Makna |
 | --- | --- |
 | `context_requested` | Konteks yang diminta saat startup. |
 | `context_train` | Kapasitas dari metadata GGUF yang dilaporkan [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/v1.3.0/tools/server/server-context.cpp), atau `null` jika tidak tersedia. |
 | `context` | Jendela yang dipakai API. Dibatasi konfigurasi, ukuran slot dan kapasitas GGUF yang diketahui. |
+| `kv_cache_type` | Format cache K dan V untuk inferensi. |
 | `context_source` | `llama.cpp` jika ukuran slot tersedia, `config` jika hanya konfigurasi yang bisa dipakai. |
 | `max_output_tokens` | Nilai maksimum yang boleh diminta sebelum menghitung panjang masukan. |
 | `max_message_chars` dan `max_body_bytes` | Batas karakter per pesan dan jumlah byte per permintaan. |
@@ -165,9 +160,10 @@ Untuk pemakaian biasa cukup `python server.py`. Perintah Bash tersedia bila ingi
 [backend/.env.examples](backend/.env.examples) memuat contoh lengkap dan opsi manual. Kedua cara menjalankan server memakai [backend/.env.example](backend/.env.example) dengan nilai awal yang sama. Simpan rahasia hanya di `backend/.env`. Variabel lingkungan proses memiliki prioritas lebih tinggi. Mulai ulang backend setelah mengubah nilai.
 
 - `PORT=8000` untuk API, `ENGINE_PORT=8081` untuk llama.cpp. Keduanya hanya di `127.0.0.1`.
-- `GPU_INDEX=0`, `CONTEXT_SIZE=8192` dan `BUILD_JOBS=4`. Jika memori terbatas, coba konteks `4096` atau kurangi paralelisme kompilasi.
+- `GPU_INDEX=0`, `CONTEXT_SIZE=1048576` dan `BUILD_JOBS=4`.
+- `KV_CACHE_TYPE=auto` memilih `q8_0` dengan Flash Attention untuk konteks mulai 131.072 token dan `f16` di bawahnya. Pada konteks panjang, `--cache-ram 0` menonaktifkan penyimpanan salinan prompt lama di RAM. [Opsi llama.cpp](https://github.com/ggml-org/llama.cpp/blob/v1.3.0/tools/server/README.md) juga dapat dipilih manual dengan `KV_CACHE_TYPE=q8_0`, `q4_0`, atau `f16`. Kuantisasi cache mengurangi kebutuhan memori dan dapat mengubah hasil. Kuantisasi bobot GGUF tetap terpisah.
 - `GPU_LAYERS=auto` mengaktifkan `--fit on`. Nilai ini juga berlaku untuk `.env` lama. Untuk membatasi jumlah layer GPU secara manual, isi bilangan bulat 1–1.024, misalnya `GPU_LAYERS=16`. Mode manual menonaktifkan `--fit`.
-- `VRAM_RESERVE_MIB=auto` menyisihkan 3.072 MiB untuk estimasi awal pada konteks 8.192 token. Saat memuat, llama.cpp memperhitungkan alokasi aktual dengan target sisa VRAM 1.536 MiB. Nilai manual 1.536–8.192 MiB diterapkan pada estimasi dan target `--fit`.
+- `VRAM_RESERVE_MIB=auto` memperkirakan kebutuhan cache dan ruang kerja sesuai konteks serta format K/V. Estimasi ini hanya untuk pemilihan berkas. Saat memuat, llama.cpp memperhitungkan alokasi aktual dengan target sisa VRAM 1.536 MiB. Nilai manual 1.536–8.192 MiB diterapkan pada estimasi dan target `--fit`.
 - `GGUF_QUANT=auto` mengutamakan `Q4_K_M` jika muat. Jika semua pilihan otomatis melebihi anggaran VRAM, skrip mencoba yang terkecil dari daftar kuantisasi yang didukung. `GGUF_FILE` memilih nama persis dari hasil `check` dan memiliki prioritas lebih tinggi. Untuk varian terbagi, pilih bagian pertama.
 - `MODEL_DIR=.runtime/models` dapat diarahkan ke volume persisten. Sediakan ruang tambahan untuk build dan cache.
 - `HF_TOKEN` hanya diperlukan bila repositori meminta izin. Jika memakai `HF_ENDPOINT` alternatif, gunakan origin HTTPS tepercaya tanpa token. Kepercayaan pada checksum bergantung pada sumber metadata.

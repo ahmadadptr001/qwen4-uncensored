@@ -16,6 +16,7 @@ HUB = "https://huggingface.co"
 MIB = 1024 * 1024
 # https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/config.json
 NATIVE_CONTEXT = 1_048_576
+CONTEXT_MARKER = "# Qwen4 | konteks bawaan 1048576 token"
 
 
 class SetupError(Exception):
@@ -25,16 +26,39 @@ class SetupError(Exception):
 def init_env(root: Path = ROOT) -> Path:
     env = root / ".env"
     exists = env.exists()
-    if not exists or read_env(env).get("API_KEY") == "":
-        content = (env if exists else root / ".env.example").read_text(
-            encoding="utf-8-sig"
+    source = env if exists else root / ".env.example"
+    original = content = source.read_text(encoding="utf-8-sig")
+    settings = read_env(source)
+    # Upgrade only the former 8192 default in an old project template, once.
+    # Preserve custom files, operator overrides and subsequent edits to 8192.
+    if (
+        exists
+        and "CONTEXT_SIZE" not in os.environ
+        and settings.get("CONTEXT_SIZE") == "8192"
+        and CONTEXT_MARKER not in content
+        and content.startswith(
+            ("# Disalin otomatis ke .env oleh ", "# Qwen Uncensored API | NVIDIA A10")
         )
+        and content.splitlines().count("CONTEXT_SIZE=8192") == 1
+    ):
+        content = re.sub(
+            r"^CONTEXT_SIZE=8192$",
+            f"{CONTEXT_MARKER}\nCONTEXT_SIZE={NATIVE_CONTEXT}",
+            content,
+            flags=re.MULTILINE,
+        )
+        print(
+            "Konteks bawaan lama 8192 diperbarui ke 1048576 di backend/.env.",
+            file=sys.stderr,
+        )
+    if settings.get("API_KEY") == "":
         content = re.sub(
             r"^API_KEY[ \t]*=[ \t]*(?:\"\"|'')?[ \t]*$",
             "API_KEY=" + secrets.token_urlsafe(40),
             content,
             flags=re.MULTILINE,
         )
+    if not exists or content != original:
         output_path = env.with_name(".env.tmp") if exists else env
         fd = os.open(output_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as output:
@@ -65,7 +89,8 @@ class Config:
     key: str
     port: int = 8000
     engine_port: int = 8081
-    context: int = 8192
+    context: int = NATIVE_CONTEXT
+    kv_cache: str = "auto"
     reserve: int | None = None
     gpu_layers: int | None = None
     gpu_index: int = 0
@@ -76,6 +101,12 @@ class Config:
     hub: str = HUB
     llama: str = ""
     jobs: int = 4
+
+    @property
+    def cache_type(self):
+        if self.kv_cache != "auto":
+            return self.kv_cache
+        return "q8_0" if self.context >= 131_072 else "f16"
 
     @classmethod
     def load(cls, root: Path = ROOT):
@@ -116,14 +147,16 @@ class Config:
             raise SetupError(
                 "HF_TOKEN hanya boleh dikirim ke huggingface.co. Kosongkan untuk mirror publik."
             )
-        context = number("CONTEXT_SIZE", 8192, 2048, NATIVE_CONTEXT)
-        if context % 256:
-            raise SetupError("CONTEXT_SIZE harus kelipatan 256.")
+        context = number("CONTEXT_SIZE", NATIVE_CONTEXT, 2048, NATIVE_CONTEXT)
+        cache = value("KV_CACHE_TYPE", "auto").lower()
+        if cache not in ("auto", "f16", "q8_0", "q4_0"):
+            raise SetupError("KV_CACHE_TYPE harus auto, f16, q8_0, atau q4_0.")
         return cls(
             key=key,
             port=port,
             engine_port=engine_port,
             context=context,
+            kv_cache=cache,
             reserve=None
             if value("VRAM_RESERVE_MIB", "auto").lower() == "auto"
             else number("VRAM_RESERVE_MIB", 3072, 1536, 8192),

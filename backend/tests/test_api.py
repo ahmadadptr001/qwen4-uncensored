@@ -365,14 +365,48 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.fake.history[-1]["messages"], messages)
             self.assertEqual(self.fake.history[-1]["max_tokens"], available)
 
+    async def test_million_character_prompt_passes_http_and_socket(self):
+        # One character = one token only in the fake tokenizer.
+        stack = await start_stack(context=1_048_576)
+        self.addAsyncCleanup(stack.engine.close)
+        self.addAsyncCleanup(stack.api.close)
+        body = {
+            "messages": [{"role": "user", "content": "x" * 1_000_000}],
+            "max_tokens": 131_072,
+        }
+        async with aiohttp.ClientSession(
+            base_url=str(stack.api.make_url("/")), headers=AUTH
+        ) as client:
+            async with client.get("/v1/status") as response:
+                status = await response.json()
+                self.assertEqual(status["context"], 1_048_576)
+                self.assertEqual(status["max_body_bytes"], 8 * 1024 * 1024)
+                self.assertEqual(status["kv_cache_type"], "q8_0")
+            async with client.post(CHAT, json=body) as response:
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.headers["X-Max-Tokens-Effective"], "48560")
+                self.assertEqual(stack.fake.history[-1]["messages"], body["messages"])
+            async with client.ws_connect(SOCKET) as ws:
+                await ws.send_json(body)
+                self.assertEqual((await ws.receive_json())["max_tokens"], 48_560)
+                self.assertEqual([msg.data async for msg in ws][-1], "[DONE]")
+        self.assertEqual(
+            [entry["max_tokens"] for entry in stack.fake.history], [48_560, 48_560]
+        )
+
     async def test_runtime_size_and_gguf_metadata(self):
-        for info, active, trained in [
-            ({"meta": {"n_ctx": 1024, "n_ctx_train": 1048576}}, 1024, 1048576),
-            ({"context_length": 1536}, 1536, None),
-            ({"meta": {"n_ctx": 8192, "n_ctx_train": 32768}}, 2048, 32768),
-            ({"meta": {"n_ctx": 8192, "n_ctx_train": 1792}}, 1792, 1792),
-            ({"meta": {"n_ctx": True, "n_ctx_train": "bad"}}, 2048, None),
-            (None, 2048, None),
+        for info, active, trained, source in [
+            (
+                {"meta": {"n_ctx": 1024, "n_ctx_train": 1048576}},
+                1024,
+                1048576,
+                "llama.cpp",
+            ),
+            ({"context_length": 1536}, 1536, None, "llama.cpp"),
+            ({"meta": {"n_ctx": 8192, "n_ctx_train": 32768}}, 2048, 32768, "llama.cpp"),
+            ({"meta": {"n_ctx": 8192, "n_ctx_train": 1792}}, 1792, 1792, "llama.cpp"),
+            ({"meta": {"n_ctx": True, "n_ctx_train": "bad"}}, 2048, None, "config"),
+            (None, 2048, None, "config"),
         ]:
             self.fake.metadata = info
             app = create_app(self.stack.config, GROUP, ENGINE_KEY, verify_template=True)
@@ -386,12 +420,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
                     status = await resp.json()
                     self.assertEqual(status["context"], active)
                     self.assertEqual(status["context_train"], trained)
-                    self.assertEqual(
-                        status["context_source"],
-                        "config"
-                        if info is None or trained is None and active == 2048
-                        else "llama.cpp",
-                    )
+                    self.assertEqual(status["context_source"], source)
                     self.assertEqual(status["context_requested"], 2048)
                     self.assertEqual(status["max_output_tokens"], active)
                 async with client.post(

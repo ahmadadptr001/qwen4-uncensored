@@ -18,6 +18,7 @@ from unittest.mock import Mock, patch
 from config import (
     GPU,
     MIB,
+    NATIVE_CONTEXT,
     REPO,
     ROOT,
     Config,
@@ -47,7 +48,7 @@ PAYLOAD = b"GGUFstub"
 DIGEST = hashlib.sha256(PAYLOAD).hexdigest()
 PART = Part("qwen-Q4_K_M.gguf", len(PAYLOAD), DIGEST)
 GPU_FIXTURE = GPU("NVIDIA A10", 23028, 22500, 528, 3, 44, "GPU-example")
-CONFIG = Config(key="a" * 40)
+CONFIG = Config(key="a" * 40, context=8192)
 GROUP = Selection(REVISION, "Q4_K_M", (PART,))
 SERVER_GPU = replace(GPU_FIXTURE, free=22712, used=316)
 SERVER_PART = Part(
@@ -143,8 +144,75 @@ class ConfigTests(unittest.TestCase):
         config = Config.load(self.folder)
         self.assertGreater(len(config.key), 31)
         self.assertEqual(config.key, Config.load(self.folder).key)
-        self.assertEqual(config.context, 8192)
+        self.assertEqual(config.context, 1_048_576)
+        self.assertEqual(config.cache_type, "q8_0")
         self.assertEqual(config.model_dir, self.folder / ".runtime" / "models")
+
+    def test_previous_generated_defaults_upgrade_exactly_once(self):
+        path = self.folder / ".env"
+        for header in [
+            '# Disalin otomatis ke .env oleh "bash modelscope.sh init".',
+            '# Disalin otomatis ke .env oleh "python server.py".',
+            "# Qwen Uncensored API | NVIDIA A10 24 GB | ModelScope",
+        ]:
+            key = "k" * 40
+            old = f"{header}\nAPI_KEY={key}\nPORT=9876\nCONTEXT_SIZE=8192\nHF_TOKEN=example\n"
+            path.write_text(old, encoding="utf-8")
+            with patch("sys.stderr", new_callable=io.StringIO) as log:
+                config = Config.load(self.folder)
+            self.assertEqual(config.context, NATIVE_CONTEXT)
+            self.assertEqual(config.key, key)
+            self.assertNotIn(key, log.getvalue())
+            self.assertEqual(config.token, "example")
+            self.assertEqual(config.port, 9876)
+            upgraded = path.read_text(encoding="utf-8")
+            self.assertEqual(upgraded.count("CONTEXT_SIZE=1048576"), 1)
+            path.write_text(
+                upgraded.replace("CONTEXT_SIZE=1048576", "CONTEXT_SIZE=8192"),
+                encoding="utf-8",
+            )
+            self.assertEqual(Config.load(self.folder).context, 8192)
+
+    def test_preserves_custom_files_and_explicit_context(self):
+        path = self.folder / ".env"
+        for header, n in [
+            ("# Manual", 8192),
+            ("# Disalin otomatis ke .env oleh script", 32768),
+        ]:
+            original = f"{header}\nAPI_KEY={'x' * 40}\nCONTEXT_SIZE={n}\n"
+            path.write_text(original, encoding="utf-8")
+            self.assertEqual(Config.load(self.folder).context, n)
+            self.assertEqual(path.read_text(encoding="utf-8"), original)
+        with patch.dict(os.environ, {"CONTEXT_SIZE": "1000000"}):
+            self.assertEqual(Config.load(self.folder).context, 1_000_000)
+
+    def test_long_context_uses_quantized_cache_and_full_slot(self):
+        default = Config.load(self.folder)
+        self.assertEqual(default.context, NATIVE_CONTEXT)
+        for size, cache, expected in [
+            (1_048_576, "auto", "q8_0"),
+            (8192, "auto", "f16"),
+            (131072, "q4_0", "q4_0"),
+            (1_048_576, "f16", "f16"),
+        ]:
+            config = replace(default, context=size, kv_cache=cache)
+            args = command(
+                config, SERVER_GROUP, Path("llama-server"), Path("engine.key")
+            )
+            self.assertEqual(args[args.index("--ctx-size") + 1], str(size))
+            self.assertEqual(
+                args[args.index("--flash-attn") + 1],
+                "auto" if expected == "f16" else "on",
+            )
+            for flag in ("--cache-type-k", "--cache-type-v"):
+                self.assertEqual(args[args.index(flag) + 1], expected)
+            if size >= 131072:
+                self.assertEqual(args[args.index("--cache-ram") + 1], "0")
+        self.assertLess(
+            budget_bytes(SERVER_GPU, default), budget_bytes(SERVER_GPU, CONFIG)
+        )
+        self.assertGreater(budget_bytes(SERVER_GPU, default), 0)
+        self.assertEqual(choose([SERVER_GROUP], default, SERVER_GPU), SERVER_GROUP)
 
     def test_context_accepts_native_range(self):
         for n in [2048, 16384, 32768, 131072, 1_048_576]:
@@ -160,7 +228,8 @@ class ConfigTests(unittest.TestCase):
             {"PORT": "8081"},
             {"CONTEXT_SIZE": "1048832"},
             {"CONTEXT_SIZE": "1792"},
-            {"CONTEXT_SIZE": "2305"},
+            {"CONTEXT_SIZE": "1048577"},
+            {"KV_CACHE_TYPE": "invalid"},
             {"GPU_LAYERS": "all"},
             {"GPU_LAYERS": "0"},
             {"GPU_LAYERS": "-1"},
@@ -299,7 +368,7 @@ class SelectionTests(unittest.TestCase):
             choose(catalog(REVISION, [unknown]), CONFIG, GPU_FIXTURE)
         with self.assertRaises(SetupError):
             choose([], CONFIG, GPU_FIXTURE)
-        self.assertEqual(budget_bytes(replace(GPU_FIXTURE, free=512), 8192), 0)
+        self.assertEqual(budget_bytes(replace(GPU_FIXTURE, free=512), CONFIG), 0)
 
     def test_a10_33_gib_gguf_selected_even_with_19_gib_budget(self):
         self.assertEqual(choose([SERVER_GROUP], CONFIG, SERVER_GPU), SERVER_GROUP)

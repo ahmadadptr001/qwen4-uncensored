@@ -163,7 +163,13 @@ def command(config: Config, group: Selection, binary: Path, key_file: Path):
         "--ctx-size",
         str(config.context),
         "--flash-attn",
-        "auto",
+        "auto" if config.cache_type == "f16" else "on",
+        "--cache-type-k",
+        config.cache_type,
+        "--cache-type-v",
+        config.cache_type,
+        # Avoid duplicating large, inactive prompts in host memory.
+        *(["--cache-ram", "0"] if config.context >= 131_072 else []),
         *placement,
         "--batch-size",
         "512",
@@ -187,7 +193,7 @@ async def warmup(config, key, proc):
             if exit_code is not None:
                 raise SetupError(
                     f"llama-server berhenti (exit {exit_code}). Periksa log GGUF dan CUDA. "
-                    "Jika CUDA kehabisan memori, coba CONTEXT_SIZE=4096 VRAM_RESERVE_MIB=4096 python server.py."
+                    "Jika memori habis, coba CONTEXT_SIZE=65536 python server.py."
                 )
             try:
                 async with client.get(
@@ -283,6 +289,10 @@ def check_ports(config):
 
 def run(config, group, gpu, binary, *, public=False):
     check_ports(config)
+    print(
+        f"Target konteks {config.context} token · cache K/V {config.cache_type} · 1 slot.",
+        flush=True,
+    )
     key = secrets.token_urlsafe(40)
     with tempfile.TemporaryDirectory(dir=RUNTIME) as temp:
         key_file = Path(temp) / "engine.key"

@@ -190,6 +190,7 @@ class Backend:
                 "model": MODEL,
                 "context": self.context,
                 "context_requested": self.config.context,
+                "kv_cache_type": self.config.cache_type,
                 "context_source": self.context_source,
                 "context_train": self.context_train,
                 "max_output_tokens": self.context,
@@ -259,9 +260,7 @@ class Backend:
                 raise ApiError(503, "Model belum siap.")
             trimmed = await fit_context(payload, self.context, self.count)
             # Keep long generations alive while chunks keep arriving.
-            timeout = aiohttp.ClientTimeout(
-                total=None, sock_connect=5, sock_read=310 if payload["stream"] else 3600
-            )
+            timeout = aiohttp.ClientTimeout(total=None, sock_connect=5, sock_read=3600)
             async with self.session.post(
                 self.engine_url + "/v1/chat/completions",
                 json=payload,

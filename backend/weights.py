@@ -115,10 +115,16 @@ def catalog(revision: str, files: list[Part]) -> list[Selection]:
     return sorted(options, key=lambda group: (group.size, group.first))
 
 
-def budget_bytes(gpu: GPU, context: int, reserve: int | None = None):
-    # Reserve space for CUDA, KV cache, activations and context. This is a preflight
-    # estimate; readiness still requires llama-server health and a generated token.
-    reserve_mib = reserve or (2560 + max(0, context - 4096) // 8)
+def budget_bytes(gpu: GPU, config: Config):
+    # Keep the short-context A10 estimate. Above 16K, extrapolating this
+    # overhead at 128 KiB/token would reserve over 128 GiB for a 1M window.
+    # Qwen4 has 10 attention layers, 2 KV heads, 256 dimensions per head.
+    # Allow 5 KiB/token for the sparse index and round up the total.
+    reserve_mib = config.reserve
+    if reserve_mib is None:
+        reserve_mib = 2560 + max(0, min(config.context, 16384) - 4096) // 8
+        kib_per_token = {"f16": 25, "q8_0": 16, "q4_0": 11}[config.cache_type]
+        reserve_mib += (max(0, config.context - 16384) * kib_per_token + 1023) // 1024
     return max(0, gpu.free - reserve_mib) * MIB
 
 
@@ -127,7 +133,7 @@ def choose(options: list[Selection], config: Config, gpu: GPU):
         raise SetupError(
             "Tidak ada GGUF lengkap dengan ukuran dan checksum di repositori."
         )
-    budget = budget_bytes(gpu, config.context, config.reserve)
+    budget = budget_bytes(gpu, config)
     candidates = options
     if config.filename:
         candidates = [s for s in candidates if s.first == config.filename]
@@ -176,7 +182,7 @@ def available_ram(meminfo=Path("/proc/meminfo"), cgroup=Path("/sys/fs/cgroup")):
 
 
 def report_placement(group: Selection, config: Config, gpu: GPU):
-    budget = budget_bytes(gpu, config.context, config.reserve)
+    budget = budget_bytes(gpu, config)
     difference = group.size - budget
     if difference <= 0:
         return
@@ -230,7 +236,7 @@ def inspect_hub(config: Config) -> Selection:
     from huggingface_hub import HfApi, get_hf_file_metadata, hf_hub_url
 
     print(
-        f"{gpu.name} · VRAM bebas {readable(gpu.free * MIB)} · anggaran {readable(budget_bytes(gpu, config.context, config.reserve))}"
+        f"{gpu.name} · VRAM bebas {readable(gpu.free * MIB)} · anggaran {readable(budget_bytes(gpu, config))}"
     )
     print(f"Sumber {config.hub}/{REPO}")
     try:

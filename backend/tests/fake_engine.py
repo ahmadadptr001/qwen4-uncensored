@@ -143,12 +143,14 @@ async def start_stack(port=0, context=2048):
 async def local():
     with patch("api.gpu_info", return_value=DEVICE):
         stack = await start_stack(18952)
+        large = await start_stack(18953, context=1_048_576)
         try:
             print(f"Mock API at {stack.api.make_url('/')}", flush=True)
             await asyncio.to_thread(sys.stdin.buffer.read, 1)
         finally:
-            await stack.api.close()
-            await stack.engine.close()
+            for server in (large, stack):
+                await server.api.close()
+                await server.engine.close()
 
 
 if __name__ == "__main__":
