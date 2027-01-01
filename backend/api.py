@@ -3,6 +3,7 @@
 import asyncio
 import hmac
 import json
+import secrets
 import time
 from contextlib import asynccontextmanager, suppress
 
@@ -33,6 +34,7 @@ class Backend:
         verify_template: bool,
     ):
         self.config = config
+        self.instance = secrets.token_hex(16)
         self.context = config.context
         self.context_train = None
         self.context_source = "config"
@@ -153,7 +155,9 @@ class Backend:
     async def health(self, request):
         ready = await self.ready()
         return web.json_response(
-            {"status": "ok" if ready else "unavailable"}, status=200 if ready else 503
+            {"status": "ok" if ready else "unavailable"},
+            headers={"X-Qwen-Instance": self.instance},
+            status=200 if ready else 503,
         )
 
     async def models(self, request):

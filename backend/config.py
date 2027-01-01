@@ -17,6 +17,18 @@ MIB = 1024 * 1024
 # https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/config.json
 NATIVE_CONTEXT = 1_048_576
 CONTEXT_MARKER = "# Qwen4 | konteks bawaan 1048576 token"
+DEFAULT_HOSTNAME = "api.syntra.fun"
+DEFAULT_TUNNEL = "qwen-syntra"
+
+
+def child_environment():
+    """Keep server credentials out of tools, package installs and the model."""
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("API_KEY", "CLOUDFLARE_API_TOKEN", "CF_API_TOKEN")
+        and not k.startswith(("HF_", "TUNNEL_", "LLAMA_ARG_"))
+    }
 
 
 class SetupError(Exception):
@@ -101,6 +113,18 @@ class Config:
     hub: str = HUB
     llama: str = ""
     jobs: int = 4
+    tunnel_mode: str = "named"
+    hostname: str = DEFAULT_HOSTNAME
+    tunnel_name: str = DEFAULT_TUNNEL
+    tunnel_token: str = ""
+
+    @property
+    def public_url(self):
+        return "https://" + self.hostname
+
+    @property
+    def local_url(self):
+        return f"http://127.0.0.1:{self.port}"
 
     @property
     def cache_type(self):
@@ -151,8 +175,36 @@ class Config:
         cache = value("KV_CACHE_TYPE", "auto").lower()
         if cache not in ("auto", "f16", "q8_0", "q4_0"):
             raise SetupError("KV_CACHE_TYPE harus auto, f16, q8_0, atau q4_0.")
+        mode = value("TUNNEL_MODE", "named").lower()
+        host = value("TUNNEL_HOSTNAME", DEFAULT_HOSTNAME).lower()
+        name = value("TUNNEL_NAME", DEFAULT_TUNNEL)
+        if mode not in ("named", "quick"):
+            raise SetupError("TUNNEL_MODE harus named atau quick.")
+        if mode == "named":
+            labels = host.split(".")
+            if (
+                len(host) > 253
+                or len(labels) < 3
+                or not labels[-1].isalpha()
+                or not all(
+                    re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                    for label in labels
+                )
+                or host.endswith((".trycloudflare.com", ".cfargotunnel.com"))
+            ):
+                raise SetupError(
+                    "TUNNEL_HOSTNAME harus berupa subdomain, misalnya api.syntra.fun, tanpa https, port, atau path."
+                )
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}", name):
+                raise SetupError(
+                    "TUNNEL_NAME harus 1–63 karakter huruf, angka, tanda hubung atau garis bawah."
+                )
         return cls(
             key=key,
+            tunnel_mode=mode,
+            hostname=host,
+            tunnel_name=name,
+            tunnel_token=value("TUNNEL_TOKEN") if mode == "named" else "",
             port=port,
             engine_port=engine_port,
             context=context,
@@ -198,6 +250,7 @@ def gpu_info(index: int) -> GPU:
                 "--format=csv,noheader,nounits",
             ],
             capture_output=True,
+            env=child_environment(),
             check=True,
             timeout=4,
             text=True,

@@ -6,6 +6,8 @@ Backend berdiri sendiri. Aplikasi web, klien terminal, atau layanan lain dapat m
 
 ## Jalankan di ModelScope
 
+Web tetap di laptop. Backend menggunakan **`https://api.syntra.fun`** melalui Cloudflare Named Tunnel. Konektor di notebook meneruskan lalu lintas ke `http://127.0.0.1:8000`. Port internal `8081` hanya untuk llama.cpp. Bila menggunakan domain sendiri, ubah `TUNNEL_HOSTNAME` dan `TUNNEL_NAME` di `backend/.env` sebelum memulai.
+
 Buka terminal pribadi di folder `backend` pada server ModelScope. Cukup jalankan satu perintah.
 
 ```bash
@@ -14,19 +16,45 @@ python server.py
 
 Skrip membuat `backend/.env` dan kunci acak jika diperlukan. Kunci yang sudah ada tetap dipakai. Pada berkas yang masih menggunakan template lama dengan `CONTEXT_SIZE=8192`, nilai bawaan itu diperbarui sekali ke `1048576`. Berkas kustom dan nilai lain dipertahankan. Setelah menyiapkan dependensi di `.runtime/venv`, skrip memeriksa GPU, port, ruang disk, dan ketersediaan berkas di Hub.
 
-Skrip menyiapkan [llama.cpp dengan CUDA](https://github.com/ggml-org/llama.cpp/releases/tag/v1.3.0), mengunduh bobot yang diperlukan, dan memverifikasi ukuran, header GGUF, serta SHA-256. API baru dibuka setelah model menghasilkan token dan uji template serta tokenizer berhasil. Selanjutnya skrip membuka Cloudflare Quick Tunnel dan menguji `/health` melalui URL publik.
+### Penyiapan Cloudflare pertama kali
 
-**Salin tiga baris dari terminal ke `frontend/.env`** di laptop, lalu mulai ulang web. Berikut contoh format keluaran dengan nilai fiktif.
+Pilih salah satu cara berikut di terminal privat. Jangan tempelkan password Cloudflare, token, maupun API key ke chat atau GitHub.
+
+**Jika hanya tahu bahwa DNS `api.syntra.fun` sudah ada**, gunakan pemeriksaan otomatis. Masuk ke [Cloudflare API Tokens](https://dash.cloudflare.com/profile/api-tokens) dari browser. Pilih **Create Token → Create Custom Token**. Batasi token ke akun terkait dan zona `syntra.fun`. Beri tiga izin berikut untuk [mencari zona](https://developers.cloudflare.com/api/zones/methods/list/) dan [menyiapkan tunnel serta DNS](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel-api/).
+
+| Lingkup | Izin | Akses |
+| --- | --- | --- |
+| Account | Cloudflare Tunnel | Edit |
+| Zone | Zone | Read |
+| Zone | DNS | Edit |
+
+Masukkan token itu saat muncul permintaan `Cloudflare API Token`. Terminal menyembunyikan input. Skrip mencari ID akun dan zona, lalu memeriksa DNS khusus `api.syntra.fun`.
+
+- Bila DNS sudah berupa [CNAME Proxied ke `<UUID>.cfargotunnel.com`](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/routing-to-tunnel/dns/), skrip memakai tunnel dari UUID tersebut, termasuk jika namanya berbeda dari `TUNNEL_NAME`.
+- Bila DNS belum ada, skrip mencari tunnel `qwen-syntra` lalu membuatnya jika diperlukan. Skrip mengisi rute kosong ke API lokal, memakai aturan terakhir `http_status:404`, dan membuat CNAME Proxied jika belum ada.
+- Bila ada record lain, rute untuk aplikasi lain, atau tujuan yang berbeda, skrip berhenti. Periksa **DNS → Records** dan **Networking → Tunnels → Routes**. Periksa pemilik dan fungsi record lama sebelum mengubahnya. Skrip tidak menghapus record, mengganti nameserver, atau mengalihkan alamat utama `syntra.fun`.
+
+**Jika sudah punya tunnel khusus dengan rute yang benar**, buka [Networking → Tunnels](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel/) dan pastikan published application `api.syntra.fun` mengarah ke `http://127.0.0.1:8000` tanpa path. Ambil [Tunnel Token](https://developers.cloudflare.com/tunnel/reference/tunnel-tokens/) dari perintah instalasi konektor. Tekan Enter saat diminta Cloudflare API Token, lalu masukkan **hanya nilai token konektor** setelah `--token`. Jalur ini mengandalkan konfigurasi tunnel yang sudah disiapkan dan tidak mengubah DNS.
+
+Untuk kedua jalur interaktif, hanya token konektor yang disimpan di `backend/.runtime/<hostname>-<port>.token` dengan izin Linux `0600`. Setelah penyiapan berhasil, token API Cloudflare yang dipakai khusus untuk inisialisasi dapat dicabut. Jaga kerahasiaan token konektor. Orang yang memilikinya dapat menjalankan konektor tunnel tersebut.
+
+### Hubungkan web lokal
+
+Skrip menyiapkan [llama.cpp dengan CUDA](https://github.com/ggml-org/llama.cpp/releases/tag/v1.3.0), mengunduh bobot yang diperlukan, dan memverifikasi ukuran, header GGUF, serta SHA-256. Konektor mulai berjalan setelah model menghasilkan token dan uji template serta tokenizer berhasil. Backend membandingkan `X-Qwen-Instance` pada respons `/health` lokal dan publik tanpa mengirim API key. Tunggu **Tunnel terverifikasi**.
+
+Salin tiga baris dari terminal ke `frontend/.env` di laptop. Gunakan nilai `API_KEY` milik backend. Kedua token Cloudflare tetap di server.
 
 ```dotenv
-BASE_URL=https://nama-acak.trycloudflare.com
+BASE_URL=https://api.syntra.fun
 API_KEY=ganti-dengan-kunci-dari-terminal-server
 STREAM=auto
 ```
 
 Biarkan terminal tetap terbuka. **Ctrl+C** menghentikan tunnel, API, dan proses inferensi. Kunci tampil di terminal pribadi. Jangan bagikan tangkapan layar atau log yang memuat kunci, dan jangan menaruhnya di JavaScript browser.
 
-Jika tunnel terputus, skrip mencoba menyambungkannya kembali sambil mempertahankan API lokal. Saat alamat berubah, perbarui `BASE_URL` dan mulai ulang web. Jika terminal menampilkan *belum terverifikasi*, buka `/health` pada URL baru dari laptop dan tunggu hasil `{"status":"ok"}`.
+Setelah notebook dimulai ulang, jalankan kembali `python server.py`. Selama `.runtime` dan `.env` dipertahankan, terminal menggunakan kembali kredensial tanpa meminta token. Alamat tetap sama setelah restart. Saat notebook mati, API tidak dapat diakses.
+
+Jika konektor terputus, skrip mencobanya kembali tanpa memuat ulang model. Bila verifikasi tertunda, periksa status tunnel, DNS Proxied, alamat tujuan, dan [koneksi keluar port 7844](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel/). Pastikan `/health` mengembalikan `{"status":"ok"}` tanpa pengalihan. [Status Healthy](https://developers.cloudflare.com/tunnel/observability/) memastikan konektor mencapai Cloudflare. Pengujian `/health` juga memeriksa rute ke API notebook ini.
 
 ## Persyaratan dan penggunaan memori
 
@@ -63,7 +91,7 @@ Jika tunnel terputus, skrip mencoba menyambungkannya kembali sambil mempertahank
 
 [Quick Tunnel](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/) memakai alamat sementara dan tidak mendukung SSE. Dengan `STREAM=auto`, web memakai [WebSocket](https://developers.cloudflare.com/cloudflare-one/faq/cloudflare-tunnels-faq/) untuk Quick Tunnel dan SSE untuk koneksi langsung atau domain tetap. Matikan **Stream** untuk menerima jawaban sekaligus sebagai JSON. Jika koneksi WebSocket gagal sebelum pesan dikirim, web dapat memakai JSON tanpa mengirim permintaan dua kali.
 
-Untuk URL tetap, jalankan API lokal dengan `bash run.sh` dan arahkan [Cloudflare Tunnel bernama](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel/) ke `http://127.0.0.1:8000`. Pertahankan kunci Bearer. Jangan arahkan tunnel ke port internal `8081`. Isi percakapan melewati infrastruktur Cloudflare.
+Mode bawaan `named` tidak beralih ke alamat sementara bila terjadi kesalahan. Untuk memakai Quick Tunnel secara sengaja, jalankan `TUNNEL_MODE=quick python server.py`. Hanya arahkan tunnel ke API terautentikasi. Isi percakapan melewati infrastruktur Cloudflare.
 
 ## API
 
@@ -146,7 +174,8 @@ Untuk pemakaian biasa cukup `python server.py`. Perintah Bash tersedia bila ingi
 
 | Perintah dari direktori `backend` | Fungsi |
 | --- | --- |
-| `python server.py` | Menyiapkan backend, membuka Quick Tunnel, dan menampilkan URL serta API key di satu terminal. |
+| `python server.py` | Menyiapkan backend dan tunnel, lalu menampilkan URL serta API key setelah verifikasi domain tetap. |
+| `python server.py --setup` | Mengulang penyiapan Named Tunnel dan mengganti token konektor tersimpan setelah berhasil. Dapat membuat rute dan DNS. Tidak memuat GPU, model, atau menjalankan server. |
 | `bash run.sh` | Menjalankan `init`, `check`, lalu `start` untuk API lokal saja. |
 | `bash modelscope.sh init` | Membuat `.env` dan kunci acak sekali. |
 | `bash modelscope.sh key` | Menampilkan kunci di terminal pribadi. |
@@ -155,11 +184,13 @@ Untuk pemakaian biasa cukup `python server.py`. Perintah Bash tersedia bila ingi
 | `bash modelscope.sh download` | Mengunduh dan memverifikasi satu varian saja. |
 | `bash modelscope.sh start` | Pemeriksaan, persiapan, verifikasi, dan layanan API. |
 | `bash modelscope.sh serve` | Memakai manifes, binary, dan bobot lokal yang sudah disiapkan di server, tanpa memeriksa Hub. |
-| `bash modelscope.sh tunnel` | Memeriksa kesiapan API dan membuka Quick Tunnel. Jika belum terpasang, mengunduh [cloudflared Linux amd64](https://github.com/cloudflare/cloudflared/releases/tag/2026.12.2) dan memeriksa SHA-256. |
+| `bash modelscope.sh tunnel` | Memeriksa API yang berjalan di terminal lain dan membuka jenis tunnel yang dipilih. Jika belum terpasang, mengunduh [cloudflared Linux amd64](https://github.com/cloudflare/cloudflared/releases/tag/2026.12.2) dan memeriksa SHA-256. |
 
-[backend/.env.examples](backend/.env.examples) memuat contoh lengkap dan opsi manual. Kedua cara menjalankan server memakai [backend/.env.example](backend/.env.example) dengan nilai awal yang sama. Simpan rahasia hanya di `backend/.env`. Variabel lingkungan proses memiliki prioritas lebih tinggi. Mulai ulang backend setelah mengubah nilai.
+[backend/.env.examples](backend/.env.examples) memuat contoh lengkap dan opsi manual. Kedua cara menjalankan server memakai [backend/.env.example](backend/.env.example) dengan nilai awal yang sama. Jangan menyimpan rahasia di berkas contoh. Gunakan input tersembunyi, secret lingkungan, atau `backend/.env` lokal sesuai jenis kunci. Variabel lingkungan proses memiliki prioritas lebih tinggi. Mulai ulang backend setelah mengubah nilai.
 
 - `PORT=8000` untuk API, `ENGINE_PORT=8081` untuk llama.cpp. Keduanya hanya di `127.0.0.1`.
+- `TUNNEL_MODE=named`, `TUNNEL_HOSTNAME=api.syntra.fun` dan `TUNNEL_NAME=qwen-syntra` juga berlaku untuk `.env` lama. Gunakan satu subdomain langsung dari zona Cloudflare, tanpa protokol, path, atau port. Konektor berjalan langsung tanpa `systemd`.
+- Untuk pemakaian tanpa prompt, sediakan `CLOUDFLARE_API_TOKEN` lewat secret lingkungan saat penyiapan pertama saja. Untuk rute yang sudah siap, `TUNNEL_TOKEN` dari lingkungan atau `backend/.env` mengambil prioritas atas cache dan menonaktifkan konfigurasi otomatis. Kosongkan nilai itu sebelum menggunakan `--setup` untuk mengulang penyiapan otomatis.
 - `GPU_INDEX=0`, `CONTEXT_SIZE=1048576` dan `BUILD_JOBS=4`.
 - `KV_CACHE_TYPE=auto` memilih `q8_0` dengan Flash Attention untuk konteks mulai 131.072 token dan `f16` di bawahnya. Pada konteks panjang, `--cache-ram 0` menonaktifkan penyimpanan salinan prompt lama di RAM. [Opsi llama.cpp](https://github.com/ggml-org/llama.cpp/blob/v1.3.0/tools/server/README.md) juga dapat dipilih manual dengan `KV_CACHE_TYPE=q8_0`, `q4_0`, atau `f16`. Kuantisasi cache mengurangi kebutuhan memori dan dapat mengubah hasil. Kuantisasi bobot GGUF tetap terpisah.
 - `GPU_LAYERS=auto` mengaktifkan `--fit on`. Nilai ini juga berlaku untuk `.env` lama. Untuk membatasi jumlah layer GPU secara manual, isi bilangan bulat 1–1.024, misalnya `GPU_LAYERS=16`. Mode manual menonaktifkan `--fit`.
@@ -177,4 +208,4 @@ Gunakan Python 3.10+ dengan `aiohttp` dari [requirements.txt](backend/requiremen
 python -m unittest discover -s tests -b
 ```
 
-Tes memakai metadata, byte contoh, proses inferensi tiruan, dan simulasi tunnel di loopback. Pengujian ini tidak memverifikasi ketersediaan model atau kemampuan A10 menjalankan bobot sebenarnya.
+Tes memakai metadata, byte contoh, proses inferensi tiruan, respons Cloudflare tiruan, dan simulasi tunnel di loopback. Pengujian ini tidak mengubah DNS dan tidak memverifikasi koneksi Cloudflare publik, ketersediaan model atau kemampuan A10 menjalankan bobot sebenarnya.

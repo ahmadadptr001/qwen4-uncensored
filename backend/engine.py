@@ -16,7 +16,7 @@ from pathlib import Path
 import aiohttp
 from aiohttp import web
 from api import create_app
-from config import GPU, MODEL, ROOT, Config, SetupError
+from config import GPU, MODEL, ROOT, Config, SetupError, child_environment
 from weights import Selection
 
 RELEASE = "v1.3.0"
@@ -25,12 +25,7 @@ RUNTIME = ROOT / ".runtime"
 
 
 def environment(gpu):
-    clean = {
-        k: v
-        for k, v in os.environ.items()
-        if not k.startswith(("HF_", "LLAMA_ARG_"))
-        and k not in ("API_KEY", "TUNNEL_TOKEN")
-    }
+    clean = child_environment()
     clean["CUDA_VISIBLE_DEVICES"] = gpu.uuid
     return clean
 
@@ -255,7 +250,7 @@ async def supervise(config, group, key, proc, *, public=False):
         if public:
             from tunnel import serve_tunnel
 
-            print("Membuka Cloudflare Quick Tunnel…", flush=True)
+            print("Membuka Cloudflare Tunnel…", flush=True)
             tunnel_task = asyncio.create_task(serve_tunnel(config))
         else:
             print("Gunakan terminal kedua untuk perintah key dan tunnel.")

@@ -1,8 +1,7 @@
-"""Manage a Quick Tunnel to the authenticated API, never to llama-server."""
+"""Manage the Cloudflare connector and verify it reaches this API process."""
 
 import asyncio
 import hashlib
-import os
 import platform
 import re
 import shutil
@@ -11,7 +10,7 @@ import urllib.request
 from contextlib import suppress
 from pathlib import Path
 
-from config import MODEL, ROOT, Config, SetupError
+from config import MODEL, ROOT, Config, SetupError, child_environment
 
 RUNTIME = ROOT / ".runtime"
 CLOUDFLARED_TAG = "2026.12.2"
@@ -22,13 +21,15 @@ QUICK_URL = re.compile(
 )
 
 
-def tunnel_env():
-    # The CLI needs network/proxy settings, not API keys or other tunnel credentials.
-    return {
-        key: value
-        for key, value in os.environ.items()
-        if key != "API_KEY" and not key.startswith(("HF_", "TUNNEL_", "LLAMA_ARG_"))
-    }
+def tunnel_env(config):
+    env = child_environment()
+    if config.tunnel_mode == "named":
+        if not config.tunnel_token:
+            raise SetupError(
+                "Tunnel Token belum tersedia. Jalankan python server.py --setup."
+            )
+        env["TUNNEL_TOKEN"] = config.tunnel_token
+    return env
 
 
 def verify_binary(path: Path):
@@ -65,7 +66,29 @@ def cloudflared() -> str:
     return str(binary)
 
 
-async def public_health(url: str) -> bool:
+async def local_instance(url):
+    import aiohttp
+
+    try:
+        async with (
+            aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=5), trust_env=False
+            ) as client,
+            client.get(url + "/health", allow_redirects=False) as response,
+        ):
+            instance = response.headers.get("X-Qwen-Instance", "")
+            if (
+                response.status == 200
+                and re.fullmatch("[0-9a-f]{32}", instance)
+                and await response.json() == {"status": "ok"}
+            ):
+                return instance
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+        pass
+    raise SetupError("API lokal belum siap. Periksa /health di terminal ModelScope.")
+
+
+async def public_health(url: str, *, expected=None) -> bool:
     import aiohttp
 
     # Probe only the public readiness endpoint. Never transmit credentials here.
@@ -78,9 +101,14 @@ async def public_health(url: str) -> bool:
                 async with client.get(
                     url + "/health", allow_redirects=False
                 ) as response:
-                    if response.status == 200 and await response.json() == {
-                        "status": "ok"
-                    }:
+                    if (
+                        response.status == 200
+                        and (
+                            expected is None
+                            or response.headers.get("X-Qwen-Instance") == expected
+                        )
+                        and await response.json() == {"status": "ok"}
+                    ):
                         return True
             except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
                 continue
@@ -122,7 +150,53 @@ async def stop_tunnel(proc):
         await proc.wait()
 
 
+async def watch_named(config: Config, tool: str):
+    instance = await local_instance(config.local_url)
+    print(
+        f"Menghubungkan Named Tunnel dan memeriksa {config.public_url}/health …",
+        flush=True,
+    )
+    # The tunnel token is never part of argv, the terminal log or an HTTP probe.
+    proc = await asyncio.create_subprocess_exec(
+        tool,
+        "tunnel",
+        "--no-autoupdate",
+        "run",
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+        env=tunnel_env(config),
+        start_new_session=True,
+    )
+    try:
+        while proc.returncode is None:
+            verified = await public_health(config.public_url, expected=instance)
+            if proc.returncode is not None:
+                break
+            if verified:
+                banner(config, config.public_url, True)
+                await proc.wait()
+                break
+            print(
+                f"Domain belum mencapai API ini. Periksa DNS Proxied, rute {config.hostname} → {config.local_url}, "
+                "dan koneksi keluar port 7844. Pemeriksaan akan diulang.",
+                flush=True,
+            )
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=15)
+                break
+            except asyncio.TimeoutError:
+                continue
+        raise SetupError(
+            "Named Tunnel terputus. Periksa Tunnel Token dan jaringan. "
+            "Gunakan python server.py --setup bila token dirotasi."
+        )
+    finally:
+        await stop_tunnel(proc)
+
+
 async def watch_tunnel(config: Config, tool: str):
+    if config.tunnel_mode == "named":
+        return await watch_named(config, tool)
     proc = await asyncio.create_subprocess_exec(
         tool,
         "tunnel",
@@ -130,7 +204,7 @@ async def watch_tunnel(config: Config, tool: str):
         f"http://127.0.0.1:{config.port}",
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
-        env=tunnel_env(),
+        env=tunnel_env(config),
         start_new_session=True,
     )
     try:
