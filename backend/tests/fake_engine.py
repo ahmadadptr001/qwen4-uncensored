@@ -4,13 +4,14 @@ import asyncio
 import json
 import sys
 from types import SimpleNamespace
-from unittest.mock import patch
 
+from accounts import Accounts, Identity
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 from api import create_app
+from chat import ApiError
 from config import GPU, MODEL, Config
-from weights import Part, Selection
+from weights import PROJECTOR, Part, Selection
 
 TEST_KEY = "local-test-" + "t" * 36
 ENGINE_KEY = "isolated-fake-engine"
@@ -18,11 +19,45 @@ GROUP = Selection("e" * 40, "Q4_K_M", (Part("mock-Q4_K_M.gguf", 12, "0" * 64),))
 DEVICE = GPU("NVIDIA A10", 23028, 3028, 20000, 14, 51, "GPU-mock")
 
 
+class FakeAccounts(Accounts):
+    """Private test double. Production has no unmetered master key."""
+
+    async def authenticate(self, request):
+        if request.headers.get("Authorization") == "Bearer " + TEST_KEY:
+            return Identity("aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa", "1" * 64, "key")
+        if request.headers.get("X-Qwen-Guest") == "1":
+            return await super().authenticate(request)
+        raise ApiError(401, "Kunci API tidak valid.")
+
+    async def rpc(self, name, **data):
+        if name == "reserve":
+            return {"output": data["output"]}
+        if name == "finish":
+            return {"settled": True}
+        if name == "account":
+            return {
+                "role": "guest",
+                "user_id": None,
+                "email": None,
+                "environment": "sandbox",
+                "free": 6000,
+                "paid": 0,
+            }
+        raise ApiError(503, "Simulasi tidak tersedia.")
+
+
+class InvalidSession(FakeAccounts):
+    async def authenticate(self, request):
+        raise ApiError(401, "Sesi kedaluwarsa.")
+
+
 class FakeEngine:
     def __init__(self):
         self.ready = True
         self.metadata = {"meta": {"n_ctx": 2048, "n_ctx_train": 1_048_576}}
         self.history = []
+        self.counts = []
+        self.respond = None
         self.auth = []
         self.processing = asyncio.Event()
         self.release = asyncio.Event()
@@ -38,15 +73,26 @@ class FakeEngine:
         if request.path == "/v1/models":
             return web.json_response({"data": [self.metadata]})
         payload = await request.json()
-        if request.path == "/apply-template":
-            return web.json_response(
-                {"prompt": " ".join(m["content"] for m in payload["messages"])}
+        if request.path in ("/apply-template", "/v1/chat/completions/input_tokens"):
+            self.counts.append(payload)
+            prompt = " ".join(
+                str(m.get("content") or "")
+                if not isinstance(m.get("content"), list)
+                else "image " + " ".join(p.get("text", "") for p in m["content"])
+                for m in payload["messages"]
             )
+            if payload.get("tools"):
+                prompt += json.dumps(payload["tools"])
+            if request.path == "/apply-template":
+                return web.json_response({"prompt": prompt})
+            return web.json_response({"input_tokens": len(prompt)})
         if request.path == "/tokenize":
             return web.json_response({"tokens": [1] * len(payload["content"])})
         if request.path != "/v1/chat/completions":
             raise web.HTTPNotFound()
         self.history.append(payload)
+        if self.respond:
+            return await self.respond(request, payload)
         text = payload["messages"][-1]["content"]
         if text == "busy":
             self.processing.set()
@@ -117,7 +163,7 @@ class FakeEngine:
         if text == "broken":
             await stream.write(b"data: broken\n\n")
         else:
-            usage = {"choices": [], "usage": {"completion_tokens": tokens}}
+            usage = {"choices": [], "usage": completion["usage"]}
             await stream.write(
                 ("data: " + json.dumps(usage) + "\n\ndata: [DONE]\n\n").encode()
             )
@@ -125,32 +171,61 @@ class FakeEngine:
         return stream
 
 
-async def start_stack(port=0, context=2048):
+async def start_stack(
+    port=0, context=2048, *, access_type=FakeAccounts, vision=True, **settings
+):
     fake = FakeEngine()
     fake.metadata["meta"]["n_ctx"] = context
     app = web.Application(client_max_size=16 * 1024 * 1024)
     app.router.add_route("*", "/{tail:.*}", fake.serve)
     engine = TestServer(app, handler_cancellation=True)
     await engine.start_server()
-    config = Config(key=TEST_KEY, engine_port=engine.port, context=context)
+    config = Config(
+        ip_secret="private-test-salt-" + "s" * 32,
+        engine_port=engine.port,
+        context=context,
+        **settings,
+    )
+    access = access_type(config)
     api = TestServer(
-        create_app(config, GROUP, ENGINE_KEY), port=port, handler_cancellation=True
+        create_app(
+            config,
+            Selection(
+                GROUP.revision,
+                GROUP.quant,
+                GROUP.parts,
+                Part(PROJECTOR, 12, "b" * 64) if vision else None,
+            ),
+            ENGINE_KEY,
+            access=access,
+        ),
+        port=port,
+        handler_cancellation=True,
     )
     await api.start_server()
-    return SimpleNamespace(fake=fake, engine=engine, api=api, config=config)
+    return SimpleNamespace(
+        fake=fake, engine=engine, api=api, config=config, access=access
+    )
 
 
 async def local():
-    with patch("api.gpu_info", return_value=DEVICE):
-        stack = await start_stack(18952)
-        large = await start_stack(18953, context=1_048_576)
-        try:
-            print(f"Mock API at {stack.api.make_url('/')}", flush=True)
-            await asyncio.to_thread(sys.stdin.buffer.read, 1)
-        finally:
-            for server in (large, stack):
-                await server.api.close()
-                await server.engine.close()
+    from tests.test_accounts import StubAccounts
+
+    stack = await start_stack(18952)
+    modes = [await start_stack(port) for port in (18955, 18956, 18957)]
+    accounts = [
+        await start_stack(port, access_type=StubAccounts)
+        for port in (18958, 18959, 18960)
+    ]
+    large = await start_stack(18953, context=1_048_576)
+    expired = await start_stack(18954, access_type=InvalidSession)
+    try:
+        print(f"Mock API at {stack.api.make_url('/')}", flush=True)
+        await asyncio.to_thread(sys.stdin.buffer.read, 1)
+    finally:
+        for server in (*modes, *accounts, expired, large, stack):
+            await server.api.close()
+            await server.engine.close()
 
 
 if __name__ == "__main__":

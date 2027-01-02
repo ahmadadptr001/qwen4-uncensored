@@ -1,1 +1,1 @@
-"""Offline integration tests for the ModelScope API."""
+"""Offline integration tests for the chat API."""

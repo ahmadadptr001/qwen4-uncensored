@@ -1,7 +1,8 @@
 import asyncio
+import io
 import json
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import aiohttp
 from aiohttp.test_utils import TestServer
@@ -9,7 +10,7 @@ from api import create_app
 from chat import ApiError, fit_context, validate
 from config import MODEL, SetupError
 from engine import warmup
-from fake_engine import DEVICE, ENGINE_KEY, GROUP, TEST_KEY, start_stack
+from fake_engine import ENGINE_KEY, GROUP, TEST_KEY, start_stack
 
 MESSAGES = [{"role": "user", "content": "Halo"}]
 CHAT = "/v1/chat/completions"
@@ -89,7 +90,7 @@ class ContextTests(unittest.IsolatedAsyncioTestCase):
             {"temperature": 5},
             {"top_p": -1},
             {"model": "not-this-one"},
-            {"tools": []},
+            {"tools": [1]},
             {"chat_template": "xx"},
         ]:
             bad.append({"messages": MESSAGES, **arg})
@@ -100,9 +101,6 @@ class ContextTests(unittest.IsolatedAsyncioTestCase):
 
 class ApiTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        gpu = patch("api.gpu_info", return_value=DEVICE)
-        self.metrics = gpu.start()
-        self.addCleanup(gpu.stop)
         self.stack = await start_stack()
         self.addAsyncCleanup(self.stack.engine.close)
         self.addAsyncCleanup(self.stack.api.close)
@@ -141,22 +139,45 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(resp.headers["Cache-Control"], "no-store")
                 data = await resp.json()
                 self.assertTrue(data["ready"])
-                self.assertEqual(data["gpu"], "NVIDIA A10")
+                self.assertSetEqual(
+                    set(data),
+                    {
+                        "ready",
+                        "model",
+                        "context",
+                        "max_output_tokens",
+                        "max_message_chars",
+                        "max_body_bytes",
+                        "vision",
+                        "busy",
+                        "streaming",
+                        "tools",
+                        "accounts",
+                    },
+                )
                 self.assertEqual(data["context"], 2048)
                 self.assertEqual(data["max_output_tokens"], 2048)
                 self.assertEqual(data["max_message_chars"], 24000)
-                self.assertEqual(data["max_body_bytes"], 512 * 1024)
+                self.assertEqual(data["max_body_bytes"], 8 * 1024 * 1024)
                 self.assertNotIn(TEST_KEY, await resp.text())
-        self.metrics.assert_called_once()
         async with self.client.get("/v1/models", headers=AUTH) as resp:
             self.assertEqual((await resp.json())["data"][0]["id"], MODEL)
 
-    async def test_metrics_missing_does_not_break_chat(self):
-        self.metrics.side_effect = SetupError("test")
-        async with self.client.get("/v1/status", headers=AUTH) as resp:
+    async def test_guest_sees_no_deployment_metadata(self):
+        async with self.client.get("/v1/status", headers={"X-Qwen-Guest": "1"}) as resp:
             status = await resp.json()
             self.assertTrue(status["ready"])
-            self.assertIsNone(status["gpu"])
+            for field in (
+                "gpu",
+                "used",
+                "kv_cache_type",
+                "filename",
+                "revision",
+                "quant",
+                "context_train",
+                "temperature",
+            ):
+                self.assertNotIn(field, status)
 
     async def test_absent_inference(self):
         self.fake.ready = False
@@ -282,7 +303,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('data: {"error"', await resp.text())
 
     async def test_invalid_body_and_size(self):
-        for body, status in [(b"{", 400), (b"x" * 600000, 413)]:
+        for body, status in [(b"{", 400), (io.BytesIO(b"x" * 8_400_000), 413)]:
             async with self.client.post(
                 CHAT, data=body, headers={**AUTH, "Content-Type": "application/json"}
             ) as resp:
@@ -381,7 +402,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
                 status = await response.json()
                 self.assertEqual(status["context"], 1_048_576)
                 self.assertEqual(status["max_body_bytes"], 8 * 1024 * 1024)
-                self.assertEqual(status["kv_cache_type"], "q8_0")
+                self.assertNotIn("kv_cache_type", status)
             async with client.post(CHAT, json=body) as response:
                 self.assertEqual(response.status, 200)
                 self.assertEqual(response.headers["X-Max-Tokens-Effective"], "48560")
@@ -395,7 +416,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_runtime_size_and_gguf_metadata(self):
-        for info, active, trained, source in [
+        for info, active, _trained, _source in [
             (
                 {"meta": {"n_ctx": 1024, "n_ctx_train": 1048576}},
                 1024,
@@ -409,7 +430,13 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
             (None, 2048, None, "config"),
         ]:
             self.fake.metadata = info
-            app = create_app(self.stack.config, GROUP, ENGINE_KEY, verify_template=True)
+            app = create_app(
+                self.stack.config,
+                GROUP,
+                ENGINE_KEY,
+                verify_template=True,
+                access=self.stack.access,
+            )
             async with (
                 TestServer(app) as server,
                 aiohttp.ClientSession(
@@ -419,9 +446,9 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
                 async with client.get("/v1/status") as resp:
                     status = await resp.json()
                     self.assertEqual(status["context"], active)
-                    self.assertEqual(status["context_train"], trained)
-                    self.assertEqual(status["context_source"], source)
-                    self.assertEqual(status["context_requested"], 2048)
+                    self.assertNotIn("context_train", status)
+                    self.assertNotIn("context_source", status)
+                    self.assertNotIn("context_requested", status)
                     self.assertEqual(status["max_output_tokens"], active)
                 async with client.post(
                     CHAT, json={"messages": MESSAGES, "max_tokens": active + 1}
@@ -470,7 +497,13 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
             await warmup(self.stack.config, ENGINE_KEY, proc)
 
     async def test_template_and_tokenizer_checked_on_startup(self):
-        app = create_app(self.stack.config, GROUP, ENGINE_KEY, verify_template=True)
+        app = create_app(
+            self.stack.config,
+            GROUP,
+            ENGINE_KEY,
+            verify_template=True,
+            access=self.stack.access,
+        )
         async with TestServer(app):
-            self.assertEqual(self.fake.auth, ["Bearer " + ENGINE_KEY] * 3)
+            self.assertEqual(self.fake.auth, ["Bearer " + ENGINE_KEY] * 2)
             self.assertEqual(self.fake.history, [])

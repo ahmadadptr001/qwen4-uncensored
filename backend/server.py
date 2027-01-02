@@ -1,4 +1,4 @@
-"""One-command ModelScope entry point and first-run Cloudflare provisioning."""
+"""One-command Linux entry point and first-run Cloudflare provisioning."""
 
 import base64
 import getpass
@@ -22,6 +22,7 @@ from config import (
     DEFAULT_TUNNEL,
     LEGACY_HOSTNAME,
     LEGACY_TUNNEL,
+    PREVIOUS_DEDICATED,
     ROOT,
     Config,
     SetupError,
@@ -147,7 +148,7 @@ def api_failure(method, path, status, payload):
     elif status == 403 and not (isinstance(payload, dict) and "errors" in payload):
         hint = (
             "Respons 403 tidak memuat rincian API Cloudflare. "
-            "Periksa akses jaringan ModelScope ke api.cloudflare.com. Jangan tambah izin token."
+            "Periksa akses jaringan server ke api.cloudflare.com. Jangan tambah izin token."
         )
     elif 6111 in codes or status == 401 or (path == USER_VERIFY and 1000 in codes):
         hint = "Kredensial ditolak. " + TOKEN_HELP
@@ -157,7 +158,7 @@ def api_failure(method, path, status, payload):
         hint = "Cloudflare menolak header permintaan. Periksa format API Token."
     elif status == 403 and path != USER_VERIFY:
         hint += (
-            " Cek akun pemilik domain dan Client IP address filtering untuk IP keluar ModelScope. "
+            " Cek akun pemilik domain dan Client IP address filtering untuk IP keluar server. "
             "Jangan pilih semua izin."
         )
     elif path.endswith("/dns_records") and any(
@@ -189,7 +190,7 @@ class Cloudflare:
         headers = {
             "Authorization": "Bearer " + self._token,
             "Accept": "application/json",
-            "User-Agent": "Qwen-ModelScope/1.0",
+            "User-Agent": "Venix-API/1.0",
         }
         if body is not None:
             headers["Content-Type"] = "application/json"
@@ -307,10 +308,22 @@ class Cloudflare:
         tunnel_id = checked_id(tunnel, "id", UUID)
         if tunnel.get("account_tag", account) != account:
             raise SetupError("Tunnel dan zona berada di akun Cloudflare yang berbeda.")
-        if host == DEFAULT_HOSTNAME and tunnel.get("name") != config.tunnel_name:
+        # Existing installations may still use the dedicated connector created
+        # before the rename. Reuse it only for an exact, already-routed match.
+        previous = (
+            record is not None
+            and host == DEFAULT_HOSTNAME
+            and config.tunnel_name == DEFAULT_TUNNEL
+            and tunnel.get("name") == PREVIOUS_DEDICATED
+        )
+        if (
+            host == DEFAULT_HOSTNAME
+            and tunnel.get("name") != config.tunnel_name
+            and not previous
+        ):
             raise SetupError(
                 f"Tunnel untuk {host} tidak cocok dengan {config.tunnel_name}. "
-                "Periksa DNS dan nama tunnel khusus Qwen. Tidak ada rute lama yang diganti."
+                "Periksa DNS dan nama tunnel khusus Venix. Tidak ada rute lama yang diganti."
             )
         if tunnel.get("deleted_at"):
             raise SetupError(
@@ -321,7 +334,7 @@ class Cloudflare:
             source is None and tunnel.get("remote_config") is False
         ):
             raise SetupError(
-                f"Tunnel untuk {host} dikelola lewat berkas lokal. Gunakan tunnel khusus Qwen "
+                f"Tunnel untuk {host} dikelola lewat berkas lokal. Gunakan tunnel khusus Venix "
                 "yang dikelola Cloudflare. Konfigurasi tunnel lama dibiarkan utuh."
             )
         endpoint = f"{tunnels}/{tunnel_id}"
@@ -353,6 +366,10 @@ class Cloudflare:
                 )
             settings = current["config"]
         update = route_config(settings, config)
+        if previous and update is not None:
+            raise SetupError(
+                "Periksa rute konektor khusus yang lama. Tidak ada perubahan DNS."
+            )
         if existing is not None:
             print(f"Menggunakan Named Tunnel yang sudah ada untuk {host}.", flush=True)
         token = tunnel.get("token") or self.request("GET", endpoint + "/token")
@@ -462,7 +479,7 @@ def check_token(token, *, account=None, tunnel_id=None):
 def ask_secret(prompt):
     if not sys.stdin.isatty():
         raise SetupError(
-            "Buka terminal privat ModelScope atau atur CLOUDFLARE_API_TOKEN / TUNNEL_TOKEN di secret lingkungan."
+            "Buka terminal privat server atau atur CLOUDFLARE_API_TOKEN / TUNNEL_TOKEN di secret lingkungan."
         )
     try:
         with warnings.catch_warnings():
@@ -470,7 +487,7 @@ def ask_secret(prompt):
             return getpass.getpass(prompt).strip()
     except (EOFError, getpass.GetPassWarning):
         raise SetupError(
-            "Terminal tidak mendukung input rahasia. Gunakan terminal privat ModelScope."
+            "Terminal tidak mendukung input rahasia. Gunakan terminal privat server."
         ) from None
 
 
@@ -559,4 +576,10 @@ def prepare_tunnel(config: Config, *, renew=False):
 if __name__ == "__main__":
     from launch import cli
 
-    cli(["tunnel-setup"] if sys.argv[1:] == ["--setup"] else ["server", *sys.argv[1:]])
+    commands = {"--setup": "tunnel-setup", "--check-accounts": "accounts-check"}
+    args = sys.argv[1:]
+    cli(
+        [commands[args[0]]]
+        if len(args) == 1 and args[0] in commands
+        else ["server", *args]
+    )

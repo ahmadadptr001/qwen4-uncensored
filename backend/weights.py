@@ -5,7 +5,7 @@ import json
 import os
 import re
 import shutil
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path, PurePosixPath
 
 from config import GPU, MIB, REPO, Config, SetupError, require_server
@@ -37,6 +37,7 @@ SPLIT = re.compile(r"(.+)-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
 QUANT = re.compile(
     r"(?<![A-Z0-9])((?:I?Q[1-8]|TQ[12])(?:_[A-Z0-9]+)*|[BF]*F(?:16|32))(?![A-Z0-9])"
 )
+PROJECTOR = "mmproj-Qwen4-35B-A3B-BF16.gguf"
 DIGEST = re.compile(r"[0-9a-f]{64}")
 
 
@@ -52,6 +53,11 @@ class Selection:
     revision: str
     quant: str
     parts: tuple[Part, ...]
+    projector: Part | None = None
+
+    @property
+    def files(self):
+        return self.parts + ((self.projector,) if self.projector else ())
 
     @property
     def size(self):
@@ -206,7 +212,7 @@ def disk_check(group: Selection, config: Config):
     target = group.directory(config)
     target.mkdir(parents=True, exist_ok=True)
     required = 0
-    for part in group.parts:
+    for part in group.files:
         path = target / part.name
         if not path.is_file() or path.stat().st_size != part.size:
             required += part.size
@@ -227,7 +233,7 @@ def hub_error(exc: Exception):
             f"Repositori atau berkas tidak ditemukan di Hub untuk {REPO}."
         )
     return SetupError(
-        f"Hub gagal diakses ({status or type(exc).__name__}). Periksa koneksi ModelScope dan HF_ENDPOINT."
+        f"Hub gagal diakses ({status or type(exc).__name__}). Periksa koneksi server dan HF_ENDPOINT."
     )
 
 
@@ -260,11 +266,24 @@ def inspect_hub(config: Config) -> Selection:
     for group in options:
         print(f"  {group.quant:<12} {readable(group.size):>11}  {group.first}")
     selected = choose(options, config, gpu)
+    if config.vision != "off":
+        projector = next(
+            (p for p in entries if valid_part(p) and p.name == PROJECTOR), None
+        )
+        if not projector and config.vision == "on":
+            raise SetupError(
+                f"Proyektor gambar {PROJECTOR} tidak tersedia di revisi ini."
+            )
+        if projector:
+            selected = replace(selected, projector=projector)
+            print(f"Gambar aktif · {projector.name} · {readable(projector.size)} · CPU")
+        else:
+            print("Proyektor gambar tidak tersedia. Melanjutkan dengan teks.")
     report_placement(selected, config, gpu)
     print(
         f"Pilihan {selected.first} · {len(selected.parts)} bagian · revisi {selected.revision}"
     )
-    for part in selected.parts:
+    for part in selected.files:
         url = hf_hub_url(
             REPO, part.name, revision=selected.revision, endpoint=config.hub
         )
@@ -302,7 +321,7 @@ def download(config: Config, group: Selection):
 
     target = group.directory(config)
     disk_check(group, config)
-    for part in group.parts:
+    for part in group.files:
         path = target / part.name
         if not path.is_file() or path.stat().st_size != part.size:
             try:
@@ -336,6 +355,9 @@ def offline(config: Config) -> Selection:
         if data["repo"] != REPO:
             raise ValueError
         groups = catalog(data["revision"], [Part(**item) for item in data["parts"]])
+        projector = Part(**data["projector"]) if data.get("projector") else None
+        if projector and (not valid_part(projector) or projector.name != PROJECTOR):
+            raise ValueError
         if len(groups) != 1 or len(groups[0].parts) != len(data["parts"]):
             raise ValueError
     except (KeyError, TypeError, ValueError, OSError) as exc:
@@ -343,7 +365,11 @@ def offline(config: Config) -> Selection:
             "Manifest lokal tidak valid. Jalankan start atau download terlebih dahulu."
         ) from exc
     group = choose(groups, config, gpu)
+    if config.vision == "on" and not projector:
+        raise SetupError("Jalankan download untuk menambahkan proyektor gambar.")
+    if config.vision != "off":
+        group = replace(group, projector=projector)
     report_placement(group, config, gpu)
-    for part in group.parts:
+    for part in group.files:
         verify(group.directory(config) / part.name, part)
     return group

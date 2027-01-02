@@ -1,4 +1,4 @@
-"""Configuration shared by the ModelScope launcher and the API process."""
+"""Configuration shared by the Linux launcher and the API process."""
 
 import os
 import re
@@ -18,9 +18,12 @@ MIB = 1024 * 1024
 NATIVE_CONTEXT = 1_048_576
 CONTEXT_MARKER = "# Qwen4 | konteks bawaan 1048576 token"
 DEFAULT_HOSTNAME = "ai.syntra.fun"
-LEGACY_HOSTNAME = "api.syntra.fun"
-LEGACY_TUNNEL = "syntra"
-DEFAULT_TUNNEL = "qwen-syntra"
+# The old connectors belong to this DNS zone. Do not repoint shared routes.
+DNS_ZONE = DEFAULT_HOSTNAME.partition(".")[2]
+LEGACY_HOSTNAME = "api." + DNS_ZONE
+LEGACY_TUNNEL = DNS_ZONE.partition(".")[0]
+PREVIOUS_DEDICATED = "qwen-" + LEGACY_TUNNEL
+DEFAULT_TUNNEL = "venix"
 
 
 def child_environment():
@@ -29,7 +32,18 @@ def child_environment():
         k: v
         for k, v in os.environ.items()
         if k not in ("API_KEY", "CLOUDFLARE_API_TOKEN", "CF_API_TOKEN")
-        and not k.startswith(("HF_", "TUNNEL_", "LLAMA_ARG_"))
+        and not k.endswith("_API_KEY")
+        and not k.startswith(
+            (
+                "HF_",
+                "TUNNEL_",
+                "LLAMA_ARG_",
+                "SUPABASE_",
+                "MIDTRANS_",
+                "IP_HASH_",
+                "VENIX_",
+            )
+        )
     }
 
 
@@ -49,7 +63,7 @@ def init_env(root: Path = ROOT) -> Path:
         exists
         and settings.get("TUNNEL_HOSTNAME", "").lower() == LEGACY_HOSTNAME
         and settings.get("TUNNEL_NAME", DEFAULT_TUNNEL)
-        in (DEFAULT_TUNNEL, LEGACY_TUNNEL)
+        in (DEFAULT_TUNNEL, PREVIOUS_DEDICATED, LEGACY_TUNNEL)
         and not settings.get("TUNNEL_TOKEN")
         and not os.environ.get("TUNNEL_TOKEN")
         and os.environ.get("TUNNEL_HOSTNAME", DEFAULT_HOSTNAME).lower()
@@ -61,7 +75,7 @@ def init_env(root: Path = ROOT) -> Path:
             content,
             flags=re.MULTILINE,
         )
-        if settings.get("TUNNEL_NAME") == LEGACY_TUNNEL:
+        if settings.get("TUNNEL_NAME") in (LEGACY_TUNNEL, PREVIOUS_DEDICATED):
             content = re.sub(
                 r"^[ \t]*TUNNEL_NAME[ \t]*=.*$",
                 f"TUNNEL_NAME={DEFAULT_TUNNEL}",
@@ -69,7 +83,7 @@ def init_env(root: Path = ROOT) -> Path:
                 flags=re.MULTILINE,
             )
         print(
-            f"Alamat Qwen di backend/.env diperbarui ke {DEFAULT_HOSTNAME}. DNS lama tetap utuh.",
+            f"Alamat Venix di backend/.env diperbarui ke {DEFAULT_HOSTNAME}. DNS lama tetap utuh.",
             file=sys.stderr,
         )
     # Upgrade only the former 8192 default in an old project template, once.
@@ -94,10 +108,29 @@ def init_env(root: Path = ROOT) -> Path:
             "Konteks bawaan lama 8192 diperbarui ke 1048576 di backend/.env.",
             file=sys.stderr,
         )
-    if settings.get("API_KEY") == "":
+    # Keep old operator settings intact. API_KEY is obsolete and is never
+    # accepted as a bearer or reused to pseudonymize visitors.
+    defaults = {
+        "SUPABASE_URL": "",
+        "SUPABASE_PUBLISHABLE_KEY": "",
+        "SUPABASE_SECRET_KEY": "",
+        "IP_HASH_SECRET": "",
+        "MIDTRANS_ENV": "sandbox",
+        "MIDTRANS_SERVER_KEY": "",
+        "MIDTRANS_SIGNATURE_SECRET_KEY": "",
+    }
+    missing = [f"{k}={v}" for k, v in defaults.items() if k not in settings]
+    if missing:
+        content = (
+            content.rstrip()
+            + "\n\n# Akun dan kuota Venix\n"
+            + "\n".join(missing)
+            + "\n"
+        )
+    if not settings.get("IP_HASH_SECRET") and not os.environ.get("IP_HASH_SECRET"):
         content = re.sub(
-            r"^API_KEY[ \t]*=[ \t]*(?:\"\"|'')?[ \t]*$",
-            "API_KEY=" + secrets.token_urlsafe(40),
+            r"^[ \t]*IP_HASH_SECRET[ \t]*=.*$",
+            "IP_HASH_SECRET=" + secrets.token_urlsafe(48),
             content,
             flags=re.MULTILINE,
         )
@@ -129,7 +162,14 @@ def read_env(path: Path):
 
 @dataclass(frozen=True, repr=False)
 class Config:
-    key: str
+    ip_secret: str
+    vision: str = "auto"
+    supabase_url: str = ""
+    supabase_public: str = ""
+    supabase_secret: str = ""
+    midtrans_env: str = "sandbox"
+    midtrans_server: str = ""
+    midtrans_signature: str = ""
     port: int = 8000
     engine_port: int = 8081
     context: int = NATIVE_CONTEXT
@@ -176,11 +216,18 @@ class Config:
                 raise SetupError(f"{name} harus antara {lower} dan {upper}.")
             return int(text)
 
-        key = value("API_KEY")
-        if not re.fullmatch(r"[A-Za-z0-9._~-]{32,256}", key):
-            raise SetupError(
-                "API_KEY harus 32–256 karakter URL-safe. Isi kunci acak yang kuat."
-            )
+        salt = value("IP_HASH_SECRET")
+        if not re.fullmatch(r"[a-zA-Z0-9._~-]{32,256}", salt):
+            raise SetupError("IP_HASH_SECRET harus 32–256 karakter URL-safe.")
+        supabase = value("SUPABASE_URL").rstrip("/")
+        if supabase and not re.fullmatch(r"https://[a-z0-9-]+\.supabase\.co", supabase):
+            raise SetupError("Gunakan Project URL https://<project-ref>.supabase.co.")
+        vision = value("VISION", "auto").lower()
+        if vision not in ("auto", "on", "off"):
+            raise SetupError("VISION harus auto, on atau off.")
+        payment_env = value("MIDTRANS_ENV", "sandbox")
+        if payment_env not in ("sandbox", "production"):
+            raise SetupError("MIDTRANS_ENV harus sandbox atau production.")
         port = number("PORT", 8000, 1024, 65535)
         engine_port = number("ENGINE_PORT", 8081, 1024, 65535)
         if port == engine_port:
@@ -234,14 +281,21 @@ class Config:
                 or host.endswith((".trycloudflare.com", ".cfargotunnel.com"))
             ):
                 raise SetupError(
-                    "TUNNEL_HOSTNAME harus berupa subdomain, misalnya ai.syntra.fun, tanpa https, port, atau path."
+                    "TUNNEL_HOSTNAME harus berupa subdomain, misalnya ai.example.com, tanpa https, port, atau path."
                 )
             if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}", name):
                 raise SetupError(
                     "TUNNEL_NAME harus 1–63 karakter huruf, angka, tanda hubung atau garis bawah."
                 )
         return cls(
-            key=key,
+            ip_secret=salt,
+            vision=vision,
+            supabase_url=supabase,
+            supabase_public=value("SUPABASE_PUBLISHABLE_KEY"),
+            supabase_secret=value("SUPABASE_SECRET_KEY"),
+            midtrans_env=payment_env,
+            midtrans_server=value("MIDTRANS_SERVER_KEY"),
+            midtrans_signature=value("MIDTRANS_SIGNATURE_SECRET_KEY"),
             tunnel_mode=mode,
             hostname=host,
             tunnel_name=name,
@@ -309,15 +363,13 @@ def gpu_info(index: int) -> GPU:
         )
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         raise SetupError(
-            "GPU tidak terdeteksi. Periksa nvidia-smi dan GPU_INDEX di ModelScope."
+            "GPU tidak terdeteksi. Periksa nvidia-smi dan GPU_INDEX di server."
         ) from exc
 
 
 def require_server(index: int) -> GPU:
     if sys.platform != "linux":
-        raise SetupError(
-            "Khusus terminal Linux ModelScope. Gunakan simulasi frontend di laptop."
-        )
+        raise SetupError("Khusus terminal Linux. Gunakan simulasi frontend di laptop.")
     gpu = gpu_info(index)
     if not re.search(r"\bA10G?\b", gpu.name, re.IGNORECASE) or gpu.total < 21000:
         raise SetupError(

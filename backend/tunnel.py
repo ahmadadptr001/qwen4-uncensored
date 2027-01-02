@@ -85,7 +85,7 @@ async def local_instance(url):
                 return instance
     except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
         pass
-    raise SetupError("API lokal belum siap. Periksa /health di terminal ModelScope.")
+    raise SetupError("API lokal belum siap. Periksa /health di terminal server.")
 
 
 async def public_health(url: str, *, expected=None) -> bool:
@@ -122,15 +122,17 @@ def banner(config: Config, url: str, verified: bool):
         else "URL diterbitkan, /health publik belum terverifikasi"
     )
     print(
-        f"\nQwen Uncensored · {status}\n"
+        f"\nVenix Uncensored · {status}\n"
         f"Model   {MODEL}  ·  konteks diminta {config.context} token\n"
         f"API     http://127.0.0.1:{config.port}\n"
         f"Health  {url}/health\n"
         f"Status  {url}/v1/status\n"
         f"Chat    {url}/v1/chat/completions\n"
-        "\nSalin tiga baris berikut ke frontend/.env. Rahasiakan API_KEY.\n\n"
+        f"OpenCode {url}/v1  ·  venix/{MODEL}\n"
+        f"MCP      {url}/mcp\n"
+        f"Midtrans {url}/v1/payments/midtrans/webhook  ·  {config.midtrans_env}\n"
+        "\nUntuk web, gunakan frontend/.env berikut. Buat kunci pribadi di menu API Key.\n\n"
         f"BASE_URL={url}\n"
-        f"API_KEY={config.key}\n"
         "STREAM=auto\n\n"
         "Biarkan terminal ini terbuka. Ctrl+C menghentikan tunnel, API, dan model.\n",
         flush=True,

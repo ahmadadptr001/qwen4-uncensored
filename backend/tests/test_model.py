@@ -29,6 +29,7 @@ from config import (
 )
 from engine import command, environment
 from weights import (
+    PROJECTOR,
     Part,
     Selection,
     available_ram,
@@ -48,7 +49,7 @@ PAYLOAD = b"GGUFstub"
 DIGEST = hashlib.sha256(PAYLOAD).hexdigest()
 PART = Part("qwen-Q4_K_M.gguf", len(PAYLOAD), DIGEST)
 GPU_FIXTURE = GPU("NVIDIA A10", 23028, 22500, 528, 3, 44, "GPU-example")
-CONFIG = Config(key="a" * 40, context=8192)
+CONFIG = Config(ip_secret="a" * 40, context=8192)
 GROUP = Selection(REVISION, "Q4_K_M", (PART,))
 SERVER_GPU = replace(GPU_FIXTURE, free=22712, used=316)
 SERVER_PART = Part(
@@ -126,24 +127,26 @@ class ConfigTests(unittest.TestCase):
             "API_KEY=\nPORT=8000\n", encoding="utf-8"
         )
 
-    def test_generates_random_key_once(self):
+    def test_generates_random_ip_secret_once(self):
         first = Config.load(self.folder)
         second = Config.load(self.folder)
-        self.assertEqual(first.key, second.key)
-        self.assertGreater(len(first.key), 31)
-        self.assertNotIn(first.key, repr(first))
+        self.assertEqual(first.ip_secret, second.ip_secret)
+        self.assertGreater(len(first.ip_secret), 31)
+        self.assertNotIn(first.ip_secret, repr(first))
 
     def test_public_env_examples_and_key_initialization(self):
         sample = ROOT / ".env.examples"
         values = read_env(sample)
         self.assertEqual(values, read_env(ROOT / ".env.example"))
-        self.assertEqual(values["API_KEY"], "")
+        self.assertNotIn("API_KEY", values)
+        self.assertEqual(values["SUPABASE_SECRET_KEY"], "")
+        self.assertEqual(values["MIDTRANS_SERVER_KEY"], "")
         self.assertEqual(values["HF_TOKEN"], "")
         env = self.folder / ".env"
         env.write_bytes(sample.read_bytes())
         config = Config.load(self.folder)
-        self.assertGreater(len(config.key), 31)
-        self.assertEqual(config.key, Config.load(self.folder).key)
+        self.assertGreater(len(config.ip_secret), 31)
+        self.assertEqual(config.ip_secret, Config.load(self.folder).ip_secret)
         self.assertEqual(config.context, 1_048_576)
         self.assertEqual(config.cache_type, "q8_0")
         self.assertEqual(config.model_dir, self.folder / ".runtime" / "models")
@@ -161,7 +164,7 @@ class ConfigTests(unittest.TestCase):
             with patch("sys.stderr", new_callable=io.StringIO) as log:
                 config = Config.load(self.folder)
             self.assertEqual(config.context, NATIVE_CONTEXT)
-            self.assertEqual(config.key, key)
+            self.assertNotEqual(config.ip_secret, key)
             self.assertNotIn(key, log.getvalue())
             self.assertEqual(config.token, "example")
             self.assertEqual(config.port, 9876)
@@ -182,7 +185,7 @@ class ConfigTests(unittest.TestCase):
             original = f"{header}\nAPI_KEY={'x' * 40}\nCONTEXT_SIZE={n}\n"
             path.write_text(original, encoding="utf-8")
             self.assertEqual(Config.load(self.folder).context, n)
-            self.assertEqual(path.read_text(encoding="utf-8"), original)
+            self.assertTrue(path.read_text(encoding="utf-8").startswith(original))
         with patch.dict(os.environ, {"CONTEXT_SIZE": "1000000"}):
             self.assertEqual(Config.load(self.folder).context, 1_000_000)
 
@@ -234,7 +237,9 @@ class ConfigTests(unittest.TestCase):
             {"GPU_LAYERS": "0"},
             {"GPU_LAYERS": "-1"},
             {"GPU_LAYERS": "3.5"},
-            {"API_KEY": "short"},
+            {"IP_HASH_SECRET": "short"},
+            {"SUPABASE_URL": "https://wrong.example.org"},
+            {"MIDTRANS_ENV": "invalid"},
             {"HF_ENDPOINT": "http://untrusted.invalid"},
             {"HF_ENDPOINT": "https://alternate.invalid", "HF_TOKEN": "dummy"},
             {"BUILD_JOBS": "-2"},
@@ -284,7 +289,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(args[args.index("--host") + 1], "127.0.0.1")
         self.assertEqual(args[args.index("--parallel") + 1], "1")
         self.assertIn("--api-key-file", args)
-        self.assertNotIn(CONFIG.key, args)
+        self.assertNotIn(CONFIG.ip_secret, args)
 
     def test_existing_env_automatically_uses_gpu_and_ram(self):
         config = Config.load(self.folder)
@@ -469,6 +474,56 @@ class MockHubTests(unittest.TestCase):
             REPO, files_metadata=True, timeout=35
         )
         self.hub.get_hf_file_metadata.assert_called_once()
+        self.hub.hf_hub_download.assert_not_called()
+
+    def test_matching_projector_pinned_verified_and_loaded_with_cpu_offload(self):
+        siblings = self.hub.HfApi.return_value.model_info.return_value.siblings
+        siblings.append(
+            SimpleNamespace(rfilename=PROJECTOR, size=PART.size, lfs={"sha256": DIGEST})
+        )
+        selected = inspect_hub(self.conf)
+        self.hub.hf_hub_download.assert_not_called()
+        self.assertEqual(selected.first, PART.name)
+        self.assertEqual(selected.projector.name, PROJECTOR)
+        self.assertEqual(len(selected.files), 2)
+
+        def write_stub(**kw):
+            (kw["local_dir"] / kw["filename"]).write_bytes(PAYLOAD)
+
+        self.hub.hf_hub_download.side_effect = write_stub
+        download(self.conf, selected)
+        calls = self.hub.hf_hub_download.call_args_list
+        self.assertEqual([c.kwargs["revision"] for c in calls], [REVISION, REVISION])
+        self.assertEqual([c.kwargs["filename"] for c in calls], [PART.name, PROJECTOR])
+        self.assertEqual(offline(self.conf), selected)
+        args = command(self.conf, selected, Path("llama-server"), Path("engine.key"))
+        self.assertEqual(Path(args[args.index("--mmproj") + 1]).name, PROJECTOR)
+        self.assertIn("--no-mmproj-offload", args)
+        self.assertEqual(args[args.index("--image-max-tokens") + 1], "1536")
+        text = replace(self.conf, vision="off")
+        self.assertEqual(inspect_hub(text), GROUP)
+        self.assertEqual(offline(text), GROUP)
+        self.assertNotIn("--mmproj", command(text, GROUP, Path("server"), Path("key")))
+        (selected.directory(self.conf) / PROJECTOR).write_bytes(b"GGUFxxxx")
+        with self.assertRaises(SetupError):
+            offline(self.conf)
+
+    def test_vision_on_requires_compatible_projector_and_space(self):
+        forced = replace(self.conf, vision="on")
+        with self.assertRaisesRegex(SetupError, "Proyektor"):
+            inspect_hub(forced)
+        siblings = self.hub.HfApi.return_value.model_info.return_value.siblings
+        siblings.append(
+            SimpleNamespace(rfilename=PROJECTOR, size=PART.size, lfs={"sha256": DIGEST})
+        )
+        with (
+            patch(
+                "weights.shutil.disk_usage",
+                return_value=SimpleNamespace(free=1024**3 + PART.size),
+            ),
+            self.assertRaisesRegex(SetupError, "disk"),
+        ):
+            inspect_hub(forced)
         self.hub.hf_hub_download.assert_not_called()
 
     def test_server_log_scenario_through_check_download_and_serve(self):

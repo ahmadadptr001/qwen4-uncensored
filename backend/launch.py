@@ -53,12 +53,12 @@ def configure_tunnel(config, *, renew=False):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Qwen API untuk A10 ModelScope")
+    parser = argparse.ArgumentParser(description="Venix API untuk Linux")
     parser.add_argument(
         "command",
         choices=(
             "init",
-            "key",
+            "accounts-check",
             "check",
             "download",
             "build",
@@ -71,15 +71,18 @@ def main(argv=None):
     )
     args = parser.parse_args(argv)
     if sys.platform != "linux":
-        raise SetupError("Perintah ini hanya untuk terminal Linux ModelScope.")
+        raise SetupError("Perintah ini hanya untuk terminal Linux.")
     os.chdir(ROOT)
     os.umask(0o077)
     config = Config.load()
     if args.command == "init":
-        print("Konfigurasi siap di backend/.env. Kunci yang sudah ada dipertahankan.")
+        print("Konfigurasi siap di backend/.env. Isi Supabase dan Midtrans di sana.")
         return
-    if args.command == "key":
-        print(config.key)
+    if args.command == "accounts-check":
+        ensure_runtime(args.command)
+        from accounts import check_accounts
+
+        asyncio.run(check_accounts(config, probe=True))
         return
     RUNTIME.mkdir(mode=0o700, exist_ok=True)
     if args.command == "tunnel":
@@ -125,9 +128,14 @@ def operate(command, config, gpu):
         build_engine(config, gpu)
         return
     if command in ("start", "serve", "server"):
+        from accounts import check_accounts
+
+        asyncio.run(check_accounts(config))
         check_ports(config)
     if public:
-        print("[1/5] Qwen Uncensored · konfigurasi, Python, GPU, port, dan Cloudflare.")
+        print(
+            "[1/5] Venix Uncensored · konfigurasi, Python, GPU, port, dan Cloudflare."
+        )
         config = configure_tunnel(config)
         print("[2/5] Memeriksa repositori, berkas GGUF, dan kapasitas server…")
     group = offline(config) if command == "serve" else inspect_hub(config)

@@ -49,7 +49,7 @@ def build_engine(config: Config, gpu: GPU, allow_build=True):
         ]
         if missing:
             raise SetupError(
-                "Lengkapi image CUDA ModelScope dengan "
+                "Lengkapi image CUDA server dengan "
                 + ", ".join(missing)
                 + " atau atur LLAMA_SERVER."
             )
@@ -141,6 +141,17 @@ def command(config: Config, group: Selection, binary: Path, key_file: Path):
         str(binary),
         "--model",
         str(group.directory(config) / group.first),
+        *(
+            [
+                "--mmproj",
+                str(group.directory(config) / group.projector.name),
+                "--no-mmproj-offload",
+                "--image-max-tokens",
+                "1536",
+            ]
+            if group.projector
+            else []
+        ),
         "--alias",
         MODEL,
         "--host",
@@ -183,7 +194,7 @@ async def warmup(config, key, proc):
             exit_code = proc.poll()
             if os.name == "posix" and exit_code == -signal.SIGKILL:
                 raise SetupError(
-                    "llama-server menerima SIGKILL. Periksa batas RAM kontainer dan log OOM ModelScope."
+                    "llama-server menerima SIGKILL. Periksa batas RAM kontainer dan log OOM server."
                 )
             if exit_code is not None:
                 raise SetupError(
@@ -253,7 +264,7 @@ async def supervise(config, group, key, proc, *, public=False):
             print("Membuka Cloudflare Tunnel…", flush=True)
             tunnel_task = asyncio.create_task(serve_tunnel(config))
         else:
-            print("Gunakan terminal kedua untuk perintah key dan tunnel.")
+            print("Gunakan terminal kedua untuk perintah tunnel.")
         while proc.poll() is None:
             if tunnel_task is not None and tunnel_task.done():
                 await tunnel_task

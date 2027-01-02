@@ -9,6 +9,7 @@
 !/backend/modelscope.sh
 !/backend/run.sh
 !/backend/*.py
+!/backend/supabase.sql
 !/backend/tests/
 /backend/tests/*
 !/backend/tests/*.py
